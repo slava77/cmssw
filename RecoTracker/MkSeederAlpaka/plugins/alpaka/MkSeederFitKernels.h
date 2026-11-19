@@ -630,12 +630,24 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
     }
   };
 
-  // refit_out_pt: the outlier removal after the refit, one seed per thread (the first *count, nullptr: all, of cap). A
-  // kept seed with >= 5 hits, a finite forward state with pT >= outlierPtMin and chi2 > outlierChi2: per pass, the fit
-  // of all its hits (chi2 c0) and of the hits without hit k for each droppable k (an outer-tracker hit, or a pixel hit
-  // when the seed has >= 4 pixel hits); the hit with the largest c0 - c1 > outlierChi2 is removed (also from the
-  // extension's list) and the state is that fit's (wasRefitted 1); at most outlierMaxHits passes, while >= 5 hits
-  class KernelRemoveOutliers {
+  // refit_out_pt: the outlier removal after the refit (the first *count, nullptr: all, of cap seeds), in passes of three
+  // kernels. Select (pass 1): a kept seed with >= 5 hits, a finite forward state with pT >= outlierPtMin and chi2 >
+  // outlierChi2 is active. Deltas: per active seed i and hit k (thread i * kMaxSeedHits + k), for a droppable hit (an
+  // outer-tracker hit, or a pixel hit when the seed has >= 4 pixel hits) the seed's chi2 minus the chi2 of the fit
+  // without hit k (-1: not droppable or that fit failed). Drop: per active seed, the hit with the largest delta >
+  // outlierChi2 (ties: the first) is removed (also from the extension's list) and the seed refit without it (the
+  // state, wasRefitted 1); it stays active while it has >= 5 hits. At most outlierMaxHits passes.
+  ALPAKA_FN_HOST_ACC inline uint32_t outlierSeedCount(uint32_t cap, const uint32_t *count) {
+    return count && *count < cap ? *count : cap;
+  }
+  ALPAKA_FN_ACC inline int seedPixelHits(const FitInputs &F, SeedHitsView seeds, uint32_t i) {
+    const auto row = seeds[i];
+    int npix = 0;
+    for (int k = 0; k < row.nHits(); ++k)
+      npix += F.layerGeometry[row.hitLayers()(k)].isPixel();
+    return npix;
+  }
+  class KernelOutlierSelect {
   public:
     template <typename TAcc>
     ALPAKA_FN_ACC void operator()(const TAcc &acc,
@@ -643,85 +655,114 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
                                   SeedHitsView seeds,
                                   SeedStatesView states,
                                   uint32_t cap,
-                                  const uint32_t *count) const {
+                                  const uint32_t *count,
+                                  uint8_t *active) const {
+      const FitParameters &P = F.parameters;
+      const uint32_t n = outlierSeedCount(cap, count);
+      for (uint32_t i : cms::alpakatools::uniform_elements(acc, n)) {
+        const float ipt = alpaka::math::abs(acc, states.parameters(i)(3)), c2s = states.chi2(i);
+        active[i] = seeds.isKept(i) && seeds.nHits(i) >= 5 && ipt > 0.f && 1.f / ipt >= P.outlierPtMin &&
+                    c2s > P.outlierChi2;
+      }
+    }
+  };
+  class KernelOutlierDeltas {
+  public:
+    template <typename TAcc>
+    ALPAKA_FN_ACC void operator()(const TAcc &acc,
+                                  FitInputs F,
+                                  SeedHitsView seeds,
+                                  SeedStatesView states,
+                                  uint32_t cap,
+                                  const uint32_t *count,
+                                  const uint8_t *active,
+                                  float *delta) const {
+      constexpr int kH = ::mkseeder::kMaxSeedHits;
+      const uint32_t n = outlierSeedCount(cap, count);
+      for (uint32_t t : cms::alpakatools::uniform_elements(acc, n * kH)) {
+        const uint32_t i = t / kH;
+        const int k = int(t % kH);
+        delta[t] = -1.f;
+        if (!active[i])
+          continue;
+        const int nh = seeds.nHits(i);
+        if (k >= nh || (F.layerGeometry[seeds.hitLayers(i)(k)].isPixel() && seedPixelHits(F, seeds, i) < 4))
+          continue;
+        int16_t lay1[1][kH];
+        uint32_t dh1[1][kH];
+        int n1 = 0;
+        for (int m = 0; m < nh; ++m)
+          if (m != k)
+            lay1[0][n1] = seeds.hitLayers(i)(m), dh1[0][n1] = seeds.hitRows(i)(m), ++n1;
+        bool ok1[1] = {false};
+        float p1[1][6] = {}, e1[1][21] = {}, c1[1] = {};
+        int q1[1] = {};
+        fitSeeds<1, kH>(acc, F, lay1, dh1, &n1, ok1, p1, e1, q1, c1);
+        if (ok1[0])
+          delta[t] = states.chi2(i) - c1[0];
+      }
+    }
+  };
+  class KernelOutlierDrop {
+  public:
+    template <typename TAcc>
+    ALPAKA_FN_ACC void operator()(const TAcc &acc,
+                                  FitInputs F,
+                                  SeedHitsView seeds,
+                                  SeedStatesView states,
+                                  uint32_t cap,
+                                  const uint32_t *count,
+                                  uint8_t *active,
+                                  const float *delta) const {
       constexpr int kH = ::mkseeder::kMaxSeedHits;
       const FitParameters &P = F.parameters;
-      const uint32_t n = count && *count < cap ? *count : cap;
+      const uint32_t n = outlierSeedCount(cap, count);
       for (uint32_t i : cms::alpakatools::uniform_elements(acc, n)) {
+        if (!active[i])
+          continue;
         auto row = seeds[i];
-        if (!row.isKept() || row.nHits() < 5)
+        const int nh = row.nHits();
+        int best = -1;
+        float bd = P.outlierChi2;
+        for (int k = 0; k < nh; ++k)
+          if (delta[i * kH + k] > bd)
+            bd = delta[i * kH + k], best = k;
+        if (best < 0) {
+          active[i] = 0;
           continue;
-        const float ipt = alpaka::math::abs(acc, states.parameters(i)(3)), c2s = states.chi2(i);
-        if (!(ipt > 0.f) || !(1.f / ipt >= P.outlierPtMin) || !(c2s > P.outlierChi2))
-          continue;
+        }
         int16_t lay[1][kH];
         uint32_t dh[1][kH];
-        int nh = loadSeedHits(seeds, i, lay[0], dh[0]);
-        int npix = 0;
-        for (int k = 0; k < nh; ++k)
-          npix += F.layerGeometry[lay[0][k]].isPixel();
-        bool changed = false;
-        float bPar[6] = {}, bErr[21] = {}, bC2 = 0;
-        int bChg = 0;
-        for (int pass = 0; pass < P.outlierMaxHits && nh >= 5; ++pass) {
-          bool ok0[1] = {false};
-          float p0[1][6] = {}, e0[1][21] = {}, c0[1] = {};
-          int q0[1] = {};
-          fitSeeds<1, kH>(acc, F, lay, dh, &nh, ok0, p0, e0, q0, c0);
-          if (!ok0[0])
-            break;
-          int best = -1;
-          float bd = P.outlierChi2;
-          for (int k = 0; k < nh; ++k) {
-            const bool pix = F.layerGeometry[lay[0][k]].isPixel();
-            if (pix && npix < 4)
-              continue;
-            int16_t lay1[1][kH];
-            uint32_t dh1[1][kH];
-            int n1 = 0;
-            for (int m = 0; m < nh; ++m)
-              if (m != k)
-                lay1[0][n1] = lay[0][m], dh1[0][n1] = dh[0][m], ++n1;
-            bool ok1[1] = {false};
-            float p1[1][6] = {}, e1[1][21] = {}, c1[1] = {};
-            int q1[1] = {};
-            fitSeeds<1, kH>(acc, F, lay1, dh1, &n1, ok1, p1, e1, q1, c1);
-            if (!ok1[0] || !(c0[0] - c1[0] > bd))
-              continue;
-            bd = c0[0] - c1[0], best = k;
-            for (int d = 0; d < 6; ++d)
-              bPar[d] = p1[0][d];
-            for (int d = 0; d < 21; ++d)
-              bErr[d] = e1[0][d];
-            bChg = q1[0], bC2 = c1[0];
-          }
-          if (best < 0)
-            break;
-          // the removed hit: also from the extension's list
-          const int16_t rl = lay[0][best];
-          const uint32_t rh = dh[0][best];
-          npix -= F.layerGeometry[rl].isPixel();
-          for (int m = best; m + 1 < nh; ++m)
-            lay[0][m] = lay[0][m + 1], dh[0][m] = dh[0][m + 1];
-          --nh;
-          const int ne = row.nExtensionHits();
-          for (int e = 0; e < ne; ++e)
-            if (row.extensionLayers()(e) == rl && row.extensionHits()(e) == rh) {
-              for (int m = e; m + 1 < ne; ++m)
-                row.extensionLayers()(m) = row.extensionLayers()(m + 1),
-                row.extensionHits()(m) = row.extensionHits()(m + 1);
-              row.nExtensionHits() = ne - 1;
-              break;
-            }
-          changed = true;
-        }
-        if (!changed)
+        int n1 = 0;
+        for (int m = 0; m < nh; ++m)
+          if (m != best)
+            lay[0][n1] = row.hitLayers()(m), dh[0][n1] = row.hitRows()(m), ++n1;
+        bool ok[1] = {false};
+        float p[1][6] = {}, e[1][21] = {}, c[1] = {};
+        int q[1] = {};
+        fitSeeds<1, kH>(acc, F, lay, dh, &n1, ok, p, e, q, c);
+        if (!ok[0]) {  // (the deltas' fit of the same hits worked)
+          active[i] = 0;
           continue;
-        row.nHits() = nh;
-        for (int k = 0; k < nh; ++k)
+        }
+        // the removed hit: also from the extension's list
+        const int16_t rl = row.hitLayers()(best);
+        const uint32_t rh = row.hitRows()(best);
+        const int ne = row.nExtensionHits();
+        for (int x = 0; x < ne; ++x)
+          if (row.extensionLayers()(x) == rl && row.extensionHits()(x) == rh) {
+            for (int m = x; m + 1 < ne; ++m)
+              row.extensionLayers()(m) = row.extensionLayers()(m + 1),
+              row.extensionHits()(m) = row.extensionHits()(m + 1);
+            row.nExtensionHits() = ne - 1;
+            break;
+          }
+        row.nHits() = n1;
+        for (int k = 0; k < n1; ++k)
           row.hitLayers()(k) = lay[0][k], row.hitRows()(k) = dh[0][k];
         states.wasRefitted(i) = 1;
-        storeState(states, i, bPar, bErr, bChg, bC2);
+        storeState(states, i, p[0], e[0], q[0], c[0]);
+        active[i] = n1 >= 5;
       }
     }
   };

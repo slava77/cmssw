@@ -80,15 +80,21 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                   const uint32_t *count) {
     const auto wd = fitWorkDiv(n);
     alpaka::exec<Acc1D>(queue, wd, fit::KernelRefitSeeds{}, fit, seeds, backup, states, n, count);
-    if (fit.parameters.outlierPtMin > 0 && fit.parameters.outlierMaxHits > 0)
-      alpaka::exec<Acc1D>(queue,
-                          make_workdiv<Acc1D>(divide_up_by(n, 64u), 64u),
-                          fit::KernelRemoveOutliers{},
-                          fit,
-                          seeds,
-                          states,
-                          n,
-                          count);
+    if (fit.parameters.outlierPtMin > 0 && fit.parameters.outlierMaxHits > 0) {
+      // refit_out_pt: the outlier removal (KernelOutlierSelect / Deltas / Drop)
+      constexpr uint32_t kH = ::mkseeder::kMaxSeedHits;
+      auto active = make_device_buffer<uint8_t[]>(queue, n);
+      auto delta = make_device_buffer<float[]>(queue, n * kH);
+      const auto w1 = make_workdiv<Acc1D>(divide_up_by(n, kThreads), kThreads);
+      const auto wk = make_workdiv<Acc1D>(divide_up_by(n * kH, kThreads), kThreads);
+      alpaka::exec<Acc1D>(queue, w1, fit::KernelOutlierSelect{}, fit, seeds, states, n, count, active.data());
+      for (int pass = 0; pass < fit.parameters.outlierMaxHits; ++pass) {
+        alpaka::exec<Acc1D>(
+            queue, wk, fit::KernelOutlierDeltas{}, fit, seeds, states, n, count, active.data(), delta.data());
+        alpaka::exec<Acc1D>(
+            queue, w1, fit::KernelOutlierDrop{}, fit, seeds, states, n, count, active.data(), delta.data());
+      }
+    }
     alpaka::exec<Acc1D>(
         queue, wd, fit::KernelComputeBeamlineStates{}, fit, mkseeder::SeedHitsConstView(seeds), states, n, count);
   }
