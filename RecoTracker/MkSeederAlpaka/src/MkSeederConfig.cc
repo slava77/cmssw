@@ -221,6 +221,14 @@ namespace mkseeder {
       read(j, "ext_min_ot", c.extensionMinOuterTrackerHits);
       read(j, "ext_min_ot_mk", c.extensionMinOuterTrackerHitsMarked);
       read(j, "ext_path_bonus", c.extensionPathBonus);
+      read(j, "refit_out_pt", c.refitOutlierPtMin);
+      read(j, "refit_out_chi2", c.refitOutlierChi2);
+      read(j, "refit_out_n", c.refitOutlierMaxHits);
+      read(j, "ext_hpt_pt", c.extensionHighPtThreshold);
+      read(j, "ext_wx_hpt", c.extensionWindowXHighPt);
+      read(j, "ext_wy_hpt", c.extensionWindowYHighPt);
+      read(j, "ext_amb", c.extensionAmbiguity);
+      read(j, "ext_amb_ds", c.extensionAmbiguityDScore);
 
       read(j, "pix_fill", c.pixelFillMode);
       read(j, "pix_fill_ov", c.pixelFillOverlaps);

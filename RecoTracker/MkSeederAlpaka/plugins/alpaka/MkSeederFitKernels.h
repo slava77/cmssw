@@ -630,6 +630,102 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
     }
   };
 
+  // refit_out_pt: the outlier removal after the refit, one seed per thread (the first *count, nullptr: all, of cap). A
+  // kept seed with >= 5 hits, a finite forward state with pT >= outlierPtMin and chi2 > outlierChi2: per pass, the fit
+  // of all its hits (chi2 c0) and of the hits without hit k for each droppable k (an outer-tracker hit, or a pixel hit
+  // when the seed has >= 4 pixel hits); the hit with the largest c0 - c1 > outlierChi2 is removed (also from the
+  // extension's list) and the state is that fit's (wasRefitted 1); at most outlierMaxHits passes, while >= 5 hits
+  class KernelRemoveOutliers {
+  public:
+    template <typename TAcc>
+    ALPAKA_FN_ACC void operator()(const TAcc &acc,
+                                  FitInputs F,
+                                  SeedHitsView seeds,
+                                  SeedStatesView states,
+                                  uint32_t cap,
+                                  const uint32_t *count) const {
+      constexpr int kH = ::mkseeder::kMaxSeedHits;
+      const FitParameters &P = F.parameters;
+      const uint32_t n = count && *count < cap ? *count : cap;
+      for (uint32_t i : cms::alpakatools::uniform_elements(acc, n)) {
+        auto row = seeds[i];
+        if (!row.isKept() || row.nHits() < 5)
+          continue;
+        const float ipt = alpaka::math::abs(acc, states.parameters(i)(3)), c2s = states.chi2(i);
+        if (!(ipt > 0.f) || !(1.f / ipt >= P.outlierPtMin) || !(c2s > P.outlierChi2))
+          continue;
+        int16_t lay[1][kH];
+        uint32_t dh[1][kH];
+        int nh = loadSeedHits(seeds, i, lay[0], dh[0]);
+        int npix = 0;
+        for (int k = 0; k < nh; ++k)
+          npix += F.layerGeometry[lay[0][k]].isPixel();
+        bool changed = false;
+        float bPar[6] = {}, bErr[21] = {}, bC2 = 0;
+        int bChg = 0;
+        for (int pass = 0; pass < P.outlierMaxHits && nh >= 5; ++pass) {
+          bool ok0[1] = {false};
+          float p0[1][6] = {}, e0[1][21] = {}, c0[1] = {};
+          int q0[1] = {};
+          fitSeeds<1, kH>(acc, F, lay, dh, &nh, ok0, p0, e0, q0, c0);
+          if (!ok0[0])
+            break;
+          int best = -1;
+          float bd = P.outlierChi2;
+          for (int k = 0; k < nh; ++k) {
+            const bool pix = F.layerGeometry[lay[0][k]].isPixel();
+            if (pix && npix < 4)
+              continue;
+            int16_t lay1[1][kH];
+            uint32_t dh1[1][kH];
+            int n1 = 0;
+            for (int m = 0; m < nh; ++m)
+              if (m != k)
+                lay1[0][n1] = lay[0][m], dh1[0][n1] = dh[0][m], ++n1;
+            bool ok1[1] = {false};
+            float p1[1][6] = {}, e1[1][21] = {}, c1[1] = {};
+            int q1[1] = {};
+            fitSeeds<1, kH>(acc, F, lay1, dh1, &n1, ok1, p1, e1, q1, c1);
+            if (!ok1[0] || !(c0[0] - c1[0] > bd))
+              continue;
+            bd = c0[0] - c1[0], best = k;
+            for (int d = 0; d < 6; ++d)
+              bPar[d] = p1[0][d];
+            for (int d = 0; d < 21; ++d)
+              bErr[d] = e1[0][d];
+            bChg = q1[0], bC2 = c1[0];
+          }
+          if (best < 0)
+            break;
+          // the removed hit: also from the extension's list
+          const int16_t rl = lay[0][best];
+          const uint32_t rh = dh[0][best];
+          npix -= F.layerGeometry[rl].isPixel();
+          for (int m = best; m + 1 < nh; ++m)
+            lay[0][m] = lay[0][m + 1], dh[0][m] = dh[0][m + 1];
+          --nh;
+          const int ne = row.nExtensionHits();
+          for (int e = 0; e < ne; ++e)
+            if (row.extensionLayers()(e) == rl && row.extensionHits()(e) == rh) {
+              for (int m = e; m + 1 < ne; ++m)
+                row.extensionLayers()(m) = row.extensionLayers()(m + 1),
+                row.extensionHits()(m) = row.extensionHits()(m + 1);
+              row.nExtensionHits() = ne - 1;
+              break;
+            }
+          changed = true;
+        }
+        if (!changed)
+          continue;
+        row.nHits() = nh;
+        for (int k = 0; k < nh; ++k)
+          row.hitLayers()(k) = lay[0][k], row.hitRows()(k) = dh[0][k];
+        states.wasRefitted(i) = 1;
+        storeState(states, i, bPar, bErr, bChg, bC2);
+      }
+    }
+  };
+
   // The beam-line state of each kept seed's final hits and state (the first *count, nullptr: all, of cap)
   class KernelComputeBeamlineStates {
   public:
