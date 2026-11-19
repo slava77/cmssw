@@ -948,6 +948,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
       for (int a = 0; a < 6; ++a)
         C.priorSigma[a] = seederConfig.fitPriorSigma[a];
       C.priorScale = seederConfig.fitPriorScale, C.beamlineErrorRescale = seederConfig.fitBeamlineErrorRescale;
+      C.beamlineAtFirstHit = seederConfig.fitBeamlineAtFirstHit;
       F.material = MaterialView(tables.material->const_view());
       F.modules = ModulesView(tables.modules->const_view());
       F.layerGeometry = layerGeometryView;
@@ -1207,6 +1208,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
         pv.beamSpot[k] = beamSpotDouble_[k];
       pv.features = SeedFeaturesView(features->view());
       pv.perigee = SeedPerigeeView(finalSeeds->view().perigee());
+      pv.beamlineAtFirstHit = fitInputs_.parameters.beamlineAtFirstHit;
       mkseeder::computeSeedPerigees(queue, pv);
       if (produceLastPixelStates_) {
         pixelStates.emplace(queue, int32_t(nK));

@@ -332,7 +332,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
           stateFeatures(acc, atBeamline ? f1 : f0, v.beamSpot, v.features, i);
           v.features.isDropped(i) = 0, v.features.hasStateAtBeamline(i) = atBeamline;
         }
-        // the pixel track from the beam-line state (the forward one where the beam-line fit failed: the copy keeps it)
+        // the pixel track from the beam-line state (the forward one where the beam-line fit failed: the copy keeps it):
+        // beamlineAtFirstHit, the backward fit's state on the first hit's plane (TSCBL in the field there), else on
+        // the last hit's plane
         FreeTrajectoryState b0, b1;
         if (v.states.hasBeamlineState(i)) {
           const auto st = v.states[i];
@@ -341,6 +343,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
           for (int d = 0; d < 21; ++d)
             err[d] = st.beamlineCovariance()(d);
           chg = st.beamlineCharge();
+          if (v.beamlineAtFirstHit)
+            modulePlane(
+                v.modules, v.layerGeometry[ps.hitLayers()(0)].firstModule() + v.hits.detIdInLayer(ps.hitRows()(0)), m);
         }
         if (!seedFreeState(acc, par, err, chg, m, b0))
           continue;
