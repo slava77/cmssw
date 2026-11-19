@@ -159,6 +159,8 @@ namespace mkseeder {
       read(j, "dup_hpt_dphi0", c.dupHighPtDPhi0);
       read(j, "dup_hpt_dphi1", c.dupHighPtDPhi1);
       read(j, "dup_hpt_dz", c.dupHighPtDZ);
+      read(j, "dup_hpt_sig", c.dupHighPtMaxSigma);
+      read(j, "dup_hpt_shared", c.dupHighPtMinSharedHits);
       read(j, "dup_merge", c.dupMergeMode);
       read(j, "dup_merge_ot", c.dupMergeOuterTracker);
       read(j, "dup_merge_ot_sig", c.dupMergeOuterTrackerSigma);
@@ -270,7 +272,6 @@ namespace mkseeder {
                               "dedup_helix",
                               "c_win_mode",
                               "ext_max_pix",
-                              "dup_hpt_shared",
                               "dup_hpt_ns"})
         requireSupported<int>(j, key, isZero);
       for (const char *key : {"trip_max_score",

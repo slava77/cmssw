@@ -77,7 +77,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::dup {
         return compatW(acc,
                        a,
                        b,
-                       C.maxSigma2,
+                       C.highPtMaxSigma2 > 0 ? C.highPtMaxSigma2 : C.maxSigma2,
                        std::min(C.dphi, C.highPtMaxDPhi0 + C.highPtMaxDPhi1 / pt),
                        std::min(C.dz, C.highPtMaxDz));
     }
@@ -363,6 +363,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::dup {
     };
     bool blocked = false;
     uint32_t cand[kMaxDupCandidates];
+    uint8_t candMerged[kMaxDupCandidates];  // the shared hit is a merged-cluster candidate (dup_hpt_shared)
     int nc = 0;
     bool over = false;
     for (int q = 0; q < nh && !blocked; ++q) {
@@ -384,7 +385,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::dup {
         }
         if (s2 == 1) {
           if (nc < kMaxDupCandidates)
-            cand[nc++] = j;
+            candMerged[nc] = C.highPtShared > 0 && v.hits.mergedTag(h) != 0, cand[nc++] = j;
           else
             over = true;
         }
@@ -403,10 +404,14 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::dup {
     bool drop = false;
     int own = -1;
     const int minShared = nh == 3 && C.sharedTriplet > 0 ? C.sharedTriplet : C.shared;
-    auto sharer = [&](uint32_t j, int shared) {
+    auto sharer = [&](uint32_t j, int shared, int sharedNotMerged) {
       if (shared < minShared)
         return;
       const SeedHelixParameters b = loadHelix(v.seedHelices, j);
+      // dup_hpt_shared: a high-pT pair needs that many shared hits that are not merged-cluster candidates
+      if (C.highPtShared > 0 && C.highPtThreshold > 0 && maxPt(acc, a, b) > C.highPtThreshold &&
+          sharedNotMerged < C.highPtShared)
+        return;
       drop = compat(acc, C, a, b);
       if (drop)
         own = int(j);
@@ -415,14 +420,16 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::dup {
       for (int x = 1; x < nc; ++x)
         for (int y = x; y > 0 && cand[y] < cand[y - 1]; --y) {
           const uint32_t t = cand[y];
+          const uint8_t tm = candMerged[y];
           cand[y] = cand[y - 1], cand[y - 1] = t;
+          candMerged[y] = candMerged[y - 1], candMerged[y - 1] = tm;
         }
       for (int c = 0; c < nc && !drop;) {
         const uint32_t j = cand[c];
-        int e = c;
+        int e = c, nm = 0;
         while (e < nc && cand[e] == j)
-          ++e;
-        sharer(j, e - c);
+          nm += candMerged[e], ++e;
+        sharer(j, e - c, e - c - nm);
         c = e;
       }
     } else {
@@ -430,7 +437,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::dup {
       int64_t last = -1;
       while (!drop) {
         uint32_t jMin = 0xffffffffu;
-        int shared = 0;
+        int shared = 0, sharedMerged = 0;
         for (int q = 0; q < nh; ++q) {
           const uint32_t h = v.seedHits.hitRows(i)(q);
           if (C.mergedNoShare && ::mkseeder::isStrongMergedCandidate(v.hits.mergedTag(h)))
@@ -442,16 +449,17 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::dup {
             const uint32_t j = v.seeds.seedOfRank(r2);
             if (v.seeds.state(j) != 1 || int64_t(j) <= last)
               continue;
+            const int m = C.highPtShared > 0 && v.hits.mergedTag(h) != 0;
             if (j < jMin)
-              jMin = j, shared = 1;
+              jMin = j, shared = 1, sharedMerged = m;
             else if (j == jMin)
-              ++shared;
+              ++shared, sharedMerged += m;
           }
         }
         if (jMin == 0xffffffffu)
           break;
         last = jMin;
-        sharer(jMin, shared);
+        sharer(jMin, shared, shared - sharedMerged);
       }
     }
     if (!drop && ns)
