@@ -54,6 +54,14 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     alpaka::exec<Acc1D>(queue, make_workdiv<Acc1D>(divide_up_by(v.cap, 64u), 64u), pca::KernelComputeSeedPerigees{}, v);
   }
 
+  void applySelectionPtCut(Queue &queue, mkseeder::PcaInputs const &v, float ptMin, float nSigma) {
+    if (v.cap == 0)
+      return;
+    using namespace cms::alpakatools;
+    alpaka::exec<Acc1D>(
+        queue, make_workdiv<Acc1D>(divide_up_by(v.cap, 128u), 128u), pca::KernelSelectionPtCut{}, v, ptMin, nSigma);
+  }
+
   void computeSeedPixelStates(Queue &queue, mkseeder::PcaInputs const &v, mkseeder::SeedPixelStatesView out) {
     if (v.cap == 0)
       return;

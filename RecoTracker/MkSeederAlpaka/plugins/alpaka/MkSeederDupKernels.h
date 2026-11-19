@@ -167,13 +167,25 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::dup {
     }
   };
   // per label k: kept by the probe; a quad / triplet seed with a working fit
+  // the pass's pT cut (DupParameters ptCut, ptCutNSigma) on the forward state of row i: true if it passes
+  template <typename TAcc>
+  ALPAKA_FN_ACC inline bool passesPtCut(const TAcc &acc,
+                                        const DupParameters &C,
+                                        const SeedStatesConstView &s,
+                                        uint32_t i) {
+    if (!(C.ptCut > 0.f))
+      return true;
+    const float pt = 1.f / alpaka::math::abs(acc, s.parameters(i)(3));
+    const float ptErr = pt * pt * alpaka::math::sqrt(acc, std::max(0.f, s.covariance(i)(9)));
+    return pt + C.ptCutNSigma * ptErr > C.ptCut;
+  }
   class KernelSetKeptSeedFlags {
   public:
     template <typename TAcc>
     ALPAKA_FN_ACC void operator()(const TAcc &acc, DupState v) const {
       for (uint32_t k : cms::alpakatools::uniform_elements(acc, v.nK)) {
         const bool live = !v.inputs.probeDropped(k);
-        const bool ok = live && v.fits.fitOk(k);
+        const bool ok = live && v.fits.fitOk(k) && passesPtCut(acc, v.parameters, v.fits, k);
         const bool four = v.kept.nHits(k) == 4;
         v.inputs.isLive(k) = live, v.inputs.isQuadSeed(k) = ok && four, v.inputs.isTripletSeed(k) = ok && !four;
       }
@@ -225,7 +237,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::dup {
     ALPAKA_FN_ACC void operator()(const TAcc &acc, DupState v) const {
       const uint32_t n = *v.postCount;
       for (uint32_t p : cms::alpakatools::uniform_elements(acc, v.nK))
-        v.inputs.isQuadSeed(p) = p < n && v.postHits.isKept(p) ? 1 : 0;
+        v.inputs.isQuadSeed(p) =
+            p < n && v.postHits.isKept(p) && passesPtCut(acc, v.parameters, v.postStates, p) ? 1 : 0;
     }
   };
   class KernelBuildSeedItemsFromPost {

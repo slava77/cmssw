@@ -46,7 +46,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
       // the network before its pushes)
       const int spare = 2 * view.chain.nPositions;
       auto nextFiltered = [&](int p) {
-        if (!view.chain.useStageCNet)
+        if (!view.chain.useStageCNet && !(view.tripletPtMin > 0.f))
           return -1;
         for (int q = p + 1; q < view.chain.nPositions; ++q)
           if (binnedLayerIds[q] >= 0)

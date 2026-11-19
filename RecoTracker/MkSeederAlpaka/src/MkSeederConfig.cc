@@ -169,6 +169,15 @@ namespace mkseeder {
       read(j, "dup_ns_merge", c.dupNoShareMerge);
       read(j, "dup_ns_res", c.dupNoShareMaxResidual);
       read(j, "dup_inner", c.dupInnerState);
+      read(j, "pt_cut_c", c.tripletPtMin);
+      read(j, "pt_cut_fit", c.fitPtMin);
+      read(j, "pt_cut_fit_nsig", c.fitPtMinNSigma);
+      read(j, "pt_cut_d", c.quadPtMin);
+      read(j, "pt_cut_post", c.postPtMin);
+      read(j, "pt_cut_post_nsig", c.postPtMinNSigma);
+      read(j, "sel_pt_lst", c.selectionPtMin);
+      read(j, "sel_pt_lst_nsig", c.selectionPtMinNSigma);
+      read(j, "sel_pt_lst_margin", c.selectionPtMargin);
       read(j, "lps_mid_field", c.lastPixelStateMidField);
 
       read(j, "ps_mark", c.psMark.mode);

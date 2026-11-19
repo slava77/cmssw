@@ -61,6 +61,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     // the merge's OT hits (dup_merge_ot bits for this pass, 0: all; MkSeederConfig.h)
     int mergeOT;
     float mergeOTSigma2, mergeOTMaxScore, psCurvatureSigma, psCurvatureResolution;
+    // the pT cut of this pass's input (pass 1 pt_cut_fit, pass 2 pt_cut_final; 0: none): a seed whose forward state
+    // has pT + ptCutNSigma sigma(pT) <= ptCut is not a seed of the cleaning (dropped)
+    float ptCut, ptCutNSigma;
   };
   struct DupInputs {
     DupParameters parameters;
@@ -112,6 +115,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
   void computeSeedPerigees(Queue &queue, mkseeder::PcaInputs const &v);
   // the final seeds' states at their last pixel hit (seeds whose last hit is an outer-tracker hit; MkSeederPcaKernels.h)
   void computeSeedPixelStates(Queue &queue, mkseeder::PcaInputs const &v, mkseeder::SeedPixelStatesView out);
+  // sel_pt_lst: features.isDropped = 1 (not selected by the classifier) for the final seeds whose forward state has
+  // pT + nSigma sigma(pT) <= ptMin
+  void applySelectionPtCut(Queue &queue, mkseeder::PcaInputs const &v, float ptMin, float nSigma);
   // the final seeds' hits' cluster indices (the hits' clusterIndex of their hitRows): the first *count of cap seeds
   void setSeedClusterIndices(Queue &queue,
                              mkseeder::SeedHitsConstView seeds,

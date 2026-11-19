@@ -447,6 +447,21 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     const float l3 = alpaka::math::sqrt(acc, (ux * ux + uy * uy) * (vx * vx + vy * vy) * (wx * wx + wy * wy));
     return kNominalPtPerRadius * l3 >= finder.psSeedPtMin * cr2;
   }
+  // pt_cut_c: true if stage c drops the triplet of the hit rows ia, ib, ic: its three hits' circle (in the beam frame)
+  // has pT < tripletPtMin (> 0)
+  template <typename TAcc>
+  ALPAKA_FN_ACC inline bool tripletBelowPtCut(
+      const TAcc &acc, const ChainFinderInputs &finder, uint32_t ia, uint32_t ib, uint32_t ic) {
+    if (!(finder.tripletPtMin > 0.f))
+      return false;
+    const float ux = finder.hits.xBeam(ib) - finder.hits.xBeam(ia), uy = finder.hits.yBeam(ib) - finder.hits.yBeam(ia);
+    const float vx = finder.hits.xBeam(ic) - finder.hits.xBeam(ib), vy = finder.hits.yBeam(ic) - finder.hits.yBeam(ib);
+    const float wx = ux + vx, wy = uy + vy;
+    // pT = kNominalPtPerRadius R, R = |u| |v| |w| / (2 |u x v|)
+    const float cr2 = 2.f * alpaka::math::abs(acc, ux * vy - uy * vx);
+    const float l3 = alpaka::math::sqrt(acc, (ux * ux + uy * uy) * (vx * vx + vy * vy) * (wx * wx + wy * wy));
+    return kNominalPtPerRadius * l3 < finder.tripletPtMin * cr2;
+  }
   // ps_seed: true if stage d drops the quad of the candidate c with the fourth hit ih at position p, its helix's
   // curvature k and pT pte: it has OT1-3 P hits (with ps_seed 2: and two pixel hits), pte >= ps_seed_pt, and none of its
   // OT1-3 P hits is marked with a q/pT estimate within ps_seed_curv sigma of the helix's (0: marked only)
@@ -1716,6 +1731,14 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                                                            lg,
                                                            acot);
         keep = ok && lg < stageCNetCut(finder.chain.stageCNetCut, acot) ? -1 : 0;
+        // pt_cut_c (the CPU backends' stage c applies it before its pushes)
+        if (keep == 0 && finder.tripletPtMin > 0.f) {
+          uint32_t ih[3];
+          for (int i = 0; i < 3; ++i)
+            ih[i] = finder.layers[finder.chainPositions[c.positions[i]].binnedLayerId()].firstHit() + c.hits[i];
+          if (tripletBelowPtCut(acc, finder, ih[0], ih[1], ih[2]))
+            keep = -1;
+        }
       }
       blockPush(acc, candidateQueues, 1, spare, keep, c);
     }

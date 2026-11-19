@@ -869,6 +869,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
       v.psSeed = seederConfig.psSeed, v.psStageC2 = seederConfig.psStageC2;
       v.psSeedPtMin = seederConfig.psSeedPtMin, v.psSeedSigma = seederConfig.psSeedSigma;
       v.psSeedRange = seederConfig.psSeedRange, v.psLow = seederConfig.psMark.lowPtMin > 0.f;
+      // pt_cut_d: stage d's pte is the circle of the triplet's three hits, as pt_cut_c's: the same cut, applied where
+      // the triplet is made (no stage-d work for it at any position)
+      v.tripletPtMin = std::max(seederConfig.tripletPtMin, seederConfig.quadPtMin);
     }
     if constexpr (kGpu) {
       // a GPU: the OT1-3 P hits' frames only (computed below)
@@ -1065,6 +1068,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
     C.mergeOTSigma2 = c.dupMergeOuterTrackerSigma * c.dupMergeOuterTrackerSigma;
     C.mergeOTMaxScore = c.dupMergeOuterTrackerMaxScore;
     C.psCurvatureSigma = c.psCurvatureSigma, C.psCurvatureResolution = c.psCurvatureResolution;
+    C.ptCut = pass == 1 ? c.fitPtMin : c.postPtMin, C.ptCutNSigma = pass == 1 ? c.fitPtMinNSigma : c.postPtMinNSigma;
     v.layers = postInputs_.layers, v.otHits = postInputs_.otHits;
     return v;
   }
@@ -1238,6 +1242,12 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
       nv.perigee = pv.perigee, nv.psCurvatureResolution = seederConfig_->psCurvatureResolution;
       nv.states = pv.states;
       mkseeder::computeClassifierFeatures(queue, nv);
+      // sel_pt_lst: the seeds LST's pLS acceptance drops, not selected (isDropped, after the sharing features)
+      if (seederConfig_->selectionPtMin > 0.f)
+        mkseeder::applySelectionPtCut(queue,
+                                      pv,
+                                      seederConfig_->selectionPtMin - seederConfig_->selectionPtMargin,
+                                      seederConfig_->selectionPtMinNSigma);
     }
     putProducts();
   }  // MkSeederProducer::produceSeeds()
