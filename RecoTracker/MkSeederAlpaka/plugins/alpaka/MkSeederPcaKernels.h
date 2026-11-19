@@ -147,11 +147,15 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
   // else the one opposite to it (the propagators of seedTsosOnLastHit), within the propagator's largest turning angle
   // (1.6); the field's z component at the crossing within 50% of the start's (the propagator's curvature check); the
   // curvilinear covariance with AnalyticalCurvilinearJacobian. false: no crossing (the seed is dropped).
-  // oppositeOnly: only the crossing opposite to the momentum (an AnalyticalPropagator oppositeToMomentum)
+  // oppositeOnly: only the crossing opposite to the momentum (an AnalyticalPropagator oppositeToMomentum).
+  // midField: the crossing then solved again in the field at the chord's midpoint (start - first crossing), and the
+  // Jacobian in that field: over a long step (an outer-tracker hit to a pixel hit) the field at the start alone bends
+  // the helix by the field's change along the step, (dB/B) L^2 / (2 R) in position
   ALPAKA_FN_HOST_ACC inline bool propagateToPlane(const FreeTrajectoryState &in,
                                                   const float *m,
                                                   FreeTrajectoryState &out,
-                                                  bool oppositeOnly = false) {
+                                                  bool oppositeOnly = false,
+                                                  bool midField = false) {
     namespace navdev = ::mkfitdev::navdev;
     constexpr double kMaxTurn = 1.6;
     const float pt = mpca::perp(in.p);
@@ -161,16 +165,28 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
     const double sinTheta = pt / mpca::mag(in.p);
     const Vector3 pnt{m[0], m[1], m[2]}, nrm{m[3], m[4], m[5]};
     navdev::Crossing c;
+    bool alongUsed = false;
     for (const bool along : {true, false}) {
       if (along && oppositeOnly)
         continue;
       c = navdev::arbitraryPlaneCrossing(in.x, in.p, rho, along, pnt, nrm);
+      alongUsed = along;
       if (c.status == navdev::kXingOk && std::abs(rho * c.s * sinTheta) <= kMaxTurn)
         break;
       c.status = navdev::kXingNone;
     }
     if (c.status != navdev::kXingOk)
       return false;
+    Vector3 bStep = in.b;
+    if (midField) {
+      const Vector3 mid{0.5f * (in.x.x + c.x), 0.5f * (in.x.y + c.y), 0.5f * (in.x.z + c.z)};
+      Vector3 bMid;
+      field(mid, bMid);
+      const float rhoMid = -2.99792458e-3f * (float(in.charge) / pt) * bMid.z;
+      const navdev::Crossing cm = navdev::arbitraryPlaneCrossing(in.x, in.p, rhoMid, alongUsed, pnt, nrm);
+      if (cm.status == navdev::kXingOk && std::abs(rhoMid * cm.s * sinTheta) <= kMaxTurn)
+        c = cm, bStep = bMid;
+    }
     out.x = {c.x, c.y, c.z};
     out.p = {pt * c.dx, pt * c.dy, in.p.z};
     out.charge = in.charge;
@@ -178,7 +194,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
     if (std::abs(double(out.b.z) - double(in.b.z)) > 0.5 * std::abs(double(in.b.z)))
       return false;
     double J[5][5];
-    mpca::curvilinearJacobian(in.x, in.p, in.charge, out.x, out.p, c.s, in.b, J);
+    mpca::curvilinearJacobian(in.x, in.p, in.charge, out.x, out.p, c.s, bStep, J);
     mpca::similarity5(J, in.C, out.C);
     return true;
   }
@@ -401,7 +417,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
         int chg;
         loadState(v.states, i, par, err, chg, chi2);
         FreeTrajectoryState f0, f1;
-        if (!seedFreeState(acc, par, err, chg, m, f0) || !propagateToPlane(f0, mPix, f1, true))
+        if (!seedFreeState(acc, par, err, chg, m, f0) || !propagateToPlane(f0, mPix, f1, true, v.pixelStateMidField))
           continue;
         float cpar[6], cerr[21];
         int cchg;

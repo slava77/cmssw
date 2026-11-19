@@ -165,7 +165,9 @@ void MkSeederSeedConverter::produce(edm::StreamID, edm::Event &iEvent, edm::Even
         blStates.emplace_back(i, tile->state(j, true));
       quality.push_back({seedQuality.score(i), seedQuality.fakeScore(i), seedQuality.nAmbiguous(i)});
     }
-    // the beam-line copy: the state at the beam line (if its fit worked, else the seed's)
+    // the beam-line copy: the beam-line state (if its fit worked, else the seed's). With MkSeederConfig
+    // fitBeamlineAtFirstHit (the default) that state is on the plane of the seed's FIRST hit, not its last: a consumer
+    // that makes a TrajectorySeed of this copy must place the state on hit 0's module (validation only)
     blSeeds = seeds;
     for (const auto &[i, state] : blStates)
       blSeeds[i].setState(state);
