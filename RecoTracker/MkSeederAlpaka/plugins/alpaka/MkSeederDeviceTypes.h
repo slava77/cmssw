@@ -211,6 +211,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     // ps_seed, ps_seed_pt, ps_seed_curv (stage d's quads), ps_c2 (stage c's OT third hits of two-pixel starts)
     int psSeed = 0, psStageC2 = 0, psSeedRange = 0, psLow = 0;
     float psSeedPtMin = 0, psSeedSigma = 0;
+    // pt_cut_c (> 0): stage c drops the triplets whose three hits' circle has a lower pT
+    // (max of pt_cut_c and pt_cut_d: stage d's helix pT is the same circle of the triplet's three hits)
+    float tripletPtMin = 0;
   };
 
   // ---- the steps after the seed fit on the device (MkSeederPostKernels.h)

@@ -384,6 +384,22 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
     }
   };
 
+  // sel_pt_lst: the final seeds whose forward state has pT + nSigma sigma(pT) <= ptMin are not selected (isDropped; run
+  // after the classifier's features, so the other seeds' sharing features do not change)
+  class KernelSelectionPtCut {
+  public:
+    template <typename TAcc>
+    ALPAKA_FN_ACC void operator()(const TAcc &acc, PcaInputs v, float ptMin, float nSigma) const {
+      const uint32_t n = *v.count < v.cap ? *v.count : v.cap;
+      for (uint32_t i : cms::alpakatools::uniform_elements(acc, n)) {
+        const float pt = 1.f / alpaka::math::abs(acc, v.states.parameters(i)(3));
+        const float ptErr = pt * pt * alpaka::math::sqrt(acc, alpaka::math::max(acc, 0.f, v.states.covariance(i)(9)));
+        if (!(pt + nSigma * ptErr > ptMin))
+          v.features.isDropped(i) = 1;
+      }
+    }
+  };
+
   // The state of each final seed whose last hit is an outer-tracker hit at its last pixel hit (MkSeederSeedPixelStates:
   // LSTInputProducer's stateAtLastPixelHit): the state on its last hit's module (seedFreeState, as the seed's
   // TrajectorySeed state), then the AnalyticalPropagator oppositeToMomentum onto the last pixel hit's module, without

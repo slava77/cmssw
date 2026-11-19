@@ -1719,6 +1719,15 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                 return;
               Candidate t3 = c;
               t3.hits[2] = i, t3.positions[2] = p, t3.score = sc, t3.stage = st;
+              // pt_cut_c (a GPU applies it in the pass over the triplet queue: stageCNetFilterQueue)
+              if (finder.tripletPtMin > 0.f &&
+                  tripletBelowPtCut(
+                      acc,
+                      finder,
+                      finder.layers[finder.chainPositions[c.positions[0]].binnedLayerId()].firstHit() + c.hits[0],
+                      finder.layers[finder.chainPositions[c.positions[1]].binnedLayerId()].firstHit() + c.hits[1],
+                      ih))
+                return;
               if (stcOn) {
                 StcPend &q = stcP[nStc];
                 q.t3 = t3, q.L3 = L3, q.nq = nq;

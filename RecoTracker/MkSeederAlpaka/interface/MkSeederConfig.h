@@ -146,6 +146,28 @@ namespace mkseeder {
     // trip_net_c, absent: off
     std::array<float, 5> stageCNetCuts = kStageCNetCutsOff;
 
+    // ---- the pT cuts (each off at 0): a seed whose pT estimate at a step is below the cut is dropped there. The
+    // fitted-state cuts use the forward state (the state LST cuts on), pT + nsig sigma(pT) <= cut drops.
+    // pt_cut_c: stage c's triplets, the circle of the three hits (in the beam frame; on a GPU in the pass over a
+    // position's triplet queue before its stage d, as the stage-c network);
+    // pt_cut_d: stage d, the triplet helix's pT (the windows' pte): no quads and no triplet seed of the candidate; the
+    // helix is the circle of the triplet's three hits in the beam frame, the estimate of pt_cut_c, so the seeder
+    // applies max(pt_cut_c, pt_cut_d) where the triplet is made (stage c), which removes the same seeds earlier;
+    // pt_cut_fit (pt_cut_fit_nsig): the kept quads and triplets after their fit (the first duplicate cleaning's input);
+    // pt_cut_post (pt_cut_post_nsig): the post step's seeds after the refit (the second duplicate cleaning's input);
+    // sel_pt_lst (sel_pt_lst_nsig, sel_pt_lst_margin): the final seeds that LST's pLS acceptance (pT > ptCut - 2
+    // sigma(pT), hltInputLST ptCut 0.8) drops, pT + nsig sigma(pT) <= sel_pt_lst - margin: not selected (no pixel
+    // track, no device pixel seed), after the classifier's features (the other seeds' sharing features unchanged)
+    float tripletPtMin = 0;          // pt_cut_c, GeV
+    float quadPtMin = 0;             // pt_cut_d, GeV
+    float fitPtMin = 0;              // pt_cut_fit, GeV
+    float fitPtMinNSigma = 0;        // pt_cut_fit_nsig
+    float postPtMin = 0;             // pt_cut_post, GeV
+    float postPtMinNSigma = 0;       // pt_cut_post_nsig
+    float selectionPtMin = 0;        // sel_pt_lst, GeV
+    float selectionPtMinNSigma = 2;  // sel_pt_lst_nsig
+    float selectionPtMargin = 0;     // sel_pt_lst_margin, GeV
+
     // ---- the duplicate cleanings of the fitted seeds (the second one after the pixel fill)
     float dupMaxSigma = 0;            // dup_sig (> 0 required)
     int dupMinSharedHits = 1;         // dup_shared
