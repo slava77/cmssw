@@ -1209,6 +1209,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
       pv.features = SeedFeaturesView(features->view());
       pv.perigee = SeedPerigeeView(finalSeeds->view().perigee());
       pv.beamlineAtFirstHit = fitInputs_.parameters.beamlineAtFirstHit;
+      pv.pixelStateMidField = seederConfig_->lastPixelStateMidField;
       mkseeder::computeSeedPerigees(queue, pv);
       if (produceLastPixelStates_) {
         pixelStates.emplace(queue, int32_t(nK));
@@ -1231,6 +1232,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
       nv.features = pv.features;
       nv.psMark = seederConfig_->psMark.mode, nv.layers = postInputs_.layers, nv.otHits = postInputs_.otHits;
       nv.perigee = pv.perigee, nv.psCurvatureResolution = seederConfig_->psCurvatureResolution;
+      nv.states = pv.states;
       mkseeder::computeClassifierFeatures(queue, nv);
     }
     putProducts();

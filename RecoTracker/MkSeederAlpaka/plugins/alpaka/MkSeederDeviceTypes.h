@@ -380,6 +380,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     SeedPerigeeView perigee;
     // the beam-line states are on the seed's first hit's plane (FitParameters::beamlineAtFirstHit), else its last's
     int beamlineAtFirstHit;
+    // the state at the last pixel hit in the field at the chord's midpoint (MkSeederConfig lastPixelStateMidField)
+    int pixelStateMidField;
   };
 
   // the inputs of the classifier's other features (hits, circle, clusters, sharing) of the final seeds (after
@@ -409,6 +411,10 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     OTHitsView otHits;
     SeedPerigeeView perigee;
     float psCurvatureResolution = 0.25f;
+    // the final seeds' states: the forward fit's state at the last hit (parameters, covariance, charge) and, with
+    // hasBeamlineState, the backward fit's state on the first hit's plane (beamline*; its beam-line closest approach
+    // is the perigee above); not read by the current features
+    SeedStatesConstView states;
   };
 }  // namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder
 

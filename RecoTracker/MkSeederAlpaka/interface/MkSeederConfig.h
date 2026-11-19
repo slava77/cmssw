@@ -227,6 +227,10 @@ namespace mkseeder {
     // carried onto the last hit's plane in the field at the first hit and the perigee is taken back from there in the
     // field at the last hit: a round trip in two field values that shifts dxy by about (dB/B) q r_last^2 / (2 R)
     int fitBeamlineAtFirstHit = 1;
+    // lps_mid_field: 1 the outer-tracker seeds' state at the last pixel hit (lastPixelStates, LST's
+    // stateAtLastPixelHit) is propagated from the last hit in the field at the chord's midpoint; 0 (default) in the
+    // field at the last hit, as the AnalyticalPropagator of the host LSTInputProducer
+    int lastPixelStateMidField = 0;
 
     // ---- the PS-module confirmation of the OT1-3 P hits (each off at 0)
     PSMarkParameters psMark;          // ps_mark, ps_pt, ps_d0, ps_w0, ps_hl, ps_dv, ps_cnt_pt, ps_mrg_n
