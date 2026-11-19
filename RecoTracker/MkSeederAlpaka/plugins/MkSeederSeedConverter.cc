@@ -1,6 +1,7 @@
 // MkSeederSeedConverter: the final seeds of MkSeederProducer (its event products, on the host) as mkFit's seeds,
 // mkFit's seeds of the seeder: the seeds with their quality, labelled by their position, and the same seeds with
-// their state at the beam line ("beamline": the seed's own where the beam-line fit did not work). Not needed by the
+// their beam-line state ("beamline": the backward fit's state on the first hit's plane, MkSeederSeedsSoA.h; the seed's
+// own where the beam-line fit did not work). Not needed by the
 // HLT menu (the seed classifier and the pixel tracks read the seeder's products); for validation and the mkFit seeds'
 // consumers.
 

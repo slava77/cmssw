@@ -222,6 +222,11 @@ namespace mkseeder {
     std::array<float, 6> fitPriorSigma = {1.0f, 1.0f, 1.0f, 1.0f, 0.03f, 0.03f};  // fit.prior_sigma
     float fitPriorScale = 1.0f;                                                   // fit.prior_scale
     float fitBeamlineErrorRescale = 100.f;                                        // fit.bl_err_rescale
+    // fit.bl_first: 1 (default) the beam-line state (the backward fit's state) stays on the first hit's module plane,
+    // where the pixel track's perigee (the TSCBL in the field at the first hit) starts; 0 (the former chain) it is
+    // carried onto the last hit's plane in the field at the first hit and the perigee is taken back from there in the
+    // field at the last hit: a round trip in two field values that shifts dxy by about (dB/B) q r_last^2 / (2 R)
+    int fitBeamlineAtFirstHit = 1;
 
     // ---- the PS-module confirmation of the OT1-3 P hits (each off at 0)
     PSMarkParameters psMark;          // ps_mark, ps_pt, ps_d0, ps_w0, ps_hl, ps_dv, ps_cnt_pt, ps_mrg_n

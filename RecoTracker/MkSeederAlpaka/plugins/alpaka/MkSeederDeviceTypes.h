@@ -351,6 +351,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     int useParametrizedField, applyMaterial;
     // the seed fit's prior (MkSeederConfig fitPriorSigma, fitPriorScale) and the beam-line refit's error rescale
     float priorSigma[6], priorScale, beamlineErrorRescale;
+    // MkSeederConfig fitBeamlineAtFirstHit: 1 the beam-line state stays on the first hit's plane, 0 it is carried onto
+    // the last hit's plane (kBeamlineLandings)
+    int beamlineAtFirstHit;
   };
   struct FitInputs {
     int refitEnabled;
@@ -375,6 +378,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     double beamSpot[5];  // x0, y0, z0, dxdz, dydz
     SeedFeaturesView features;
     SeedPerigeeView perigee;
+    // the beam-line states are on the seed's first hit's plane (FitParameters::beamlineAtFirstHit), else its last's
+    int beamlineAtFirstHit;
   };
 
   // the inputs of the classifier's other features (hits, circle, clusters, sharing) of the final seeds (after

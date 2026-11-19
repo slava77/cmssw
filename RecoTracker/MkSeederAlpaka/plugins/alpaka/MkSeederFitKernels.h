@@ -268,14 +268,15 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
     }
   }
 
-  // the propagations onto the last hit's plane that put the beam-line state on it to float precision (more solves of
-  // the path than mkFit's two): the TrajectorySeed made of it then needs no propagation onto the module's surface
-  // (MkSeederTrajectorySeedConverter propagateToSurface false)
+  // FitParameters::beamlineAtFirstHit 0 (the former chain): the propagations onto the last hit's plane that put the
+  // beam-line state on it to float precision (more solves of the path than mkFit's two)
   constexpr int kBeamlineLandings = 2;
 
   // the beam-line state of up to N seeds (n[l] >= 2 hits; 0: no seed) from their state at the last hit (par0, err0
-  // with the error rescaled, chg0): the backward fit through the hits to the first one, then onto the last hit's plane.
-  // ok and the state per lane with a seed
+  // with the error rescaled, chg0): the backward fit through the hits to the first one (its state on the first hit's
+  // plane, with every hit); with beamlineAtFirstHit 0 then carried onto the last hit's plane without material (in the
+  // parametrised field at the first hit: the perigee taken from there in the field at the last hit is off by about
+  // (dB/B) q r_last^2 / (2 R) in dxy). ok and the state per lane with a seed
   template <idx_t N, int kMaxHits>
   MKSEEDER_FIT_FLATTEN ALPAKA_FN_HOST_ACC inline void beamlines(const FitInputs &F,
                                                                 const int16_t (*lay)[kMaxHits],
@@ -320,21 +321,23 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
       for (int l = 0; l < N; ++l)
         bad[l] = bad[l] || (on[l] && !s.finite(l, Lanes<N>::kFinite));
     }
-    int16_t ly[N];
-    uint32_t h[N];
-    for (int l = 0; l < N; ++l) {
-      const int ll = n[l] > 0 ? l : l0;
-      ly[l] = lay[ll][n[ll] - 1], h[l] = dh[ll][n[ll] - 1];
-    }
-    mkf::MPlexHV<N> pnt, nrm, dir;
-    modulePlanes<N>(F, ly, h, pnt, nrm, dir);
-    const PropagationFlags pfNoMaterial = propagationFlags(F, false);
-    for (int r = 0; r < kBeamlineLandings; ++r) {
-      Lanes<N> out;
-      out.chg = s.chg;
-      mkf::MPlexQI<N> fail;
-      mkf::propagateHelixToPlaneMPlex<N>(s.err, s.par, s.chg, pnt, nrm, out.err, out.par, fail, N, pfNoMaterial);
-      s.par = out.par, s.err = out.err;
+    if (!F.parameters.beamlineAtFirstHit) {
+      int16_t ly[N];
+      uint32_t h[N];
+      for (int l = 0; l < N; ++l) {
+        const int ll = n[l] > 0 ? l : l0;
+        ly[l] = lay[ll][n[ll] - 1], h[l] = dh[ll][n[ll] - 1];
+      }
+      mkf::MPlexHV<N> pnt, nrm, dir;
+      modulePlanes<N>(F, ly, h, pnt, nrm, dir);
+      const PropagationFlags pfNoMaterial = propagationFlags(F, false);
+      for (int r = 0; r < kBeamlineLandings; ++r) {
+        Lanes<N> out;
+        out.chg = s.chg;
+        mkf::MPlexQI<N> fail;
+        mkf::propagateHelixToPlaneMPlex<N>(s.err, s.par, s.chg, pnt, nrm, out.err, out.par, fail, N, pfNoMaterial);
+        s.par = out.par, s.err = out.err;
+      }
     }
     for (int l = 0; l < N; ++l) {
       if (n[l] <= 0)
