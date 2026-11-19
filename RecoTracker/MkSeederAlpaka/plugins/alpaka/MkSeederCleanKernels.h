@@ -81,9 +81,20 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
   // whether the item of rank r2 shares enough hits with the item (g, flags fa) for the worse of the two quads to be
   // dropped: >= dedup, or >= dedup_hpt when both pTs are at or above dedup_hpt_pt (flags bit 4)
   ALPAKA_FN_ACC inline bool dedupShares(const CleanState &v, const MkSeederSortedHits &g, uint8_t fa, uint32_t r2) {
-    const int thr = v.parameters.dedupHighPt > 0 && (fa & v.items.dedupFlags(r2) & 0x10) ? v.parameters.dedupHighPt
-                                                                                            : v.parameters.dedup;
-    return nSharedDedup(v, g, fa, r2) >= thr;
+    const MkSeederSortedHits b = v.items.sortedHits(r2);
+    const int ns = nShared(g, b);
+    if (!(v.parameters.dedupMerged || v.parameters.dedupHighPt > 0))
+      return ns >= v.parameters.dedup;
+    // below the lowest threshold whatever the options: most pairs (one shared hit) end here
+    const int lo = v.parameters.dedupHighPt > 0 && v.parameters.dedupHighPt < v.parameters.dedup ? v.parameters.dedupHighPt
+                                                                                                  : v.parameters.dedup;
+    if (ns < lo)
+      return false;
+    const uint8_t fb = v.items.dedupFlags(r2);
+    const int thr = v.parameters.dedupHighPt > 0 && (fa & fb & 0x10) ? v.parameters.dedupHighPt : v.parameters.dedup;
+    if (ns < thr)
+      return false;
+    return (v.parameters.dedupMerged && (fa & 0xf) ? nSharedDedup(v, g, fa, r2) : ns) >= thr;
   }
 
   // the items on hit h by rank: [first, last)
