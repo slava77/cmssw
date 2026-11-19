@@ -18,6 +18,13 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     int nPatternTableEntries;  // entries of the pattern table
     int flagFailedTriplets;  // trip_dnn_ext and trip_dnn: a triplet that failed the triplet MLP (tripletFailedMlp) is flagged
     int dedup, dedupInner, nSharedHitWalk, tripCleanMin;
+    // dedup_mrg: 1 (any mergedTag bit) / 2 (isStrongMergedCandidate): the shared hits of two quads that are merged-cluster
+    // candidates count as one shared hit in total (0: off; needs mrg_tag)
+    int dedupMerged;
+    // dedup_hpt > 0: two quads whose pTs (Quad::pt) are both at or above dedup_hpt_pt need this many shared hits
+    // (instead of dedup) for the worse one to be dropped
+    int dedupHighPt;
+    float dedupHighPtThreshold;
     int outerTrackerQuadsVetoTriplets;  // 0 (min_pix_ot): the kept quads with >= 2 outer-tracker hits veto no triplet
     int tripletVetoBySingleQuad;        // trip_veto_quad: one kept quad must hold tripCleanMin of the triplet's hits
     float tripletVetoMaxQuadFakeScore;  // > 0: only kept quads with a lower fake score veto (trip_veto_fk)

@@ -61,6 +61,31 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
         ns += a.hit[x] == b.hit[y] && a.hit[x] != 0xffffffffu;
     return ns;
   }
+  // the quads' cleaning count of the shared hits of the item (g, flags fa) with the item of rank r2: dedup_mrg, the
+  // shared merged-cluster candidates count as one in total
+  ALPAKA_FN_ACC inline int nSharedDedup(const CleanState &v, const MkSeederSortedHits &g, uint8_t fa, uint32_t r2) {
+    const MkSeederSortedHits b = v.items.sortedHits(r2);
+    if (!v.parameters.dedupMerged)
+      return nShared(g, b);
+    int ns = 0, nm = 0;
+    for (int x = 0; x < 4; ++x)
+      for (int y = 0; y < 4; ++y)
+        if (g.hit[x] == b.hit[y] && g.hit[x] != 0xffffffffu) {
+          if ((fa >> x) & 1)
+            ++nm;
+          else
+            ++ns;
+        }
+    return ns + (nm > 0);
+  }
+  // whether the item of rank r2 shares enough hits with the item (g, flags fa) for the worse of the two quads to be
+  // dropped: >= dedup, or >= dedup_hpt when both pTs are at or above dedup_hpt_pt (flags bit 4)
+  ALPAKA_FN_ACC inline bool dedupShares(const CleanState &v, const MkSeederSortedHits &g, uint8_t fa, uint32_t r2) {
+    const int thr = v.parameters.dedupHighPt > 0 && (fa & v.items.dedupFlags(r2) & 0x10) ? v.parameters.dedupHighPt
+                                                                                            : v.parameters.dedup;
+    return nSharedDedup(v, g, fa, r2) >= thr;
+  }
+
   // the items on hit h by rank: [first, last)
   ALPAKA_FN_ACC inline const uint32_t *listBegin(const MkSeederItemLists *lists, uint32_t h) { return lists->begin(h); }
   ALPAKA_FN_ACC inline const uint32_t *listEnd(const MkSeederItemLists *lists, uint32_t h) { return lists->end(h); }
@@ -153,6 +178,19 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
             g.hit[b] = g.hit[b - 1], g.hit[b - 1] = x;
           }
         v.items.sortedHits(r) = g;
+        // dedup_mrg / dedup_hpt (quads only)
+        uint8_t fl = 0;
+        if (r < nQ) {
+          if (v.parameters.dedupMerged)
+            for (int k = 0; k < 4 && g.hit[k] != 0xffffffffu; ++k) {
+              const uint8_t tag = v.hits.mergedTag(v.clusterOrder.binOrderPosition(g.hit[k]));
+              if (v.parameters.dedupMerged == 2 ? ::mkseeder::isStrongMergedCandidate(tag) : tag != 0)
+                fl |= uint8_t(1u << k);
+            }
+          if (v.parameters.dedupHighPt > 0 && q.pt() >= v.parameters.dedupHighPtThreshold)
+            fl |= 0x10;
+        }
+        v.items.dedupFlags(r) = fl;
         for (int k = 0; k < nh; ++k)
           v.hitItems->count(acc, g.hit[k]);
         uint8_t s = 0;
@@ -201,11 +239,13 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
   };
 
   // the quads' cleaning of the undecided quad of rank r: dropped if a kept better-ranked quad shares >= dedup hits
-  // with it, kept if every better-ranked quad sharing >= dedup hits is dropped; false: still undecided. The states
+  // with it, kept if every better-ranked quad sharing >= dedup hits is dropped (dedupShares: with dedup_mrg /
+  // dedup_hpt); false: still undecided. The states
   // only go from undecided to final, so the latest states of the others (other threads' included) can be read
   template <typename TAcc>
   ALPAKA_FN_ACC inline bool quadStep(const TAcc &acc, const CleanState &v, uint32_t r) {
     const MkSeederSortedHits g = v.items.sortedHits(r);
+    const uint8_t fl = v.items.dedupFlags(r);
     bool drop = false, blocked = false;
     for (int a = 0; a < 4 && !drop; ++a) {
       const uint32_t h = g.hit[a];
@@ -216,7 +256,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
         const uint8_t s2 = v.items.state(r2);
         if (s2 == 2)
           continue;
-        if (nShared(g, v.items.sortedHits(r2)) < v.parameters.dedup)
+        if (!dedupShares(v, g, fl, r2))
           continue;
         if (s2 == 1) {
           drop = true;
@@ -284,6 +324,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
 
   // a dropped quad's n_amb charge: the walk over the dedup-th shortest kept lists (lengths when it was cleaned,
   // ties by the hit's position), each from its latest (best-ranked below) kept quad; the first sharing >= dedup hits
+  // (dedupShares, as the cleaning: such a quad has >= min(dedup, dedup_hpt) raw shared hits, which the walk covers)
   class KernelResolveAmbiguousQuads {
   public:
     template <typename TAcc>
@@ -295,6 +336,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
         if (v.items.state(r) != 2)
           continue;
         const MkSeederSortedHits g = v.items.sortedHits(r);
+        const uint8_t fl = v.items.dedupFlags(r);
         int ln[4];
         for (int a = 0; a < 4; ++a) {
           int c = 0;
@@ -321,7 +363,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
             const uint32_t r2 = *(e - 1);
             if (r2 >= r || v.items.state(r2) != 1)
               continue;
-            if (nShared(g, v.items.sortedHits(r2)) >= v.parameters.dedup) {
+            if (dedupShares(v, g, fl, r2)) {
               alpaka::atomicAdd(acc, &v.items.nAmbiguous(r2), 1, alpaka::hierarchy::Blocks{});
               done = true;
               break;

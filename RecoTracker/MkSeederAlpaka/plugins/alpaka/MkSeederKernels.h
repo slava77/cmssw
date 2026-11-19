@@ -2248,6 +2248,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
               const float sc = rqc * rqc + dph2 / (wpc * wpc) + (dq / wqc) * (dq / wqc);
               o.score = alpaka::math::isfinite(acc, sc) ? sc : 1e30f;
               o.fakeScore = c.score + fk_d;
+              o.pt = pte;
               if constexpr (kSerialAcc<TAcc>)
                 pend.quad(acc, fin, qs, o);
               else

@@ -134,6 +134,9 @@ namespace mkseeder {
 
       read(j, "dedup", c.quadMinSharedHitsToDrop);
       read(j, "dedup_inner", c.innermostFirst);
+      read(j, "dedup_mrg", c.quadDedupMerged);
+      read(j, "dedup_hpt", c.quadDedupHighPt);
+      read(j, "dedup_hpt_pt", c.quadDedupHighPtThreshold);
       read(j, "trip_clean_min", c.tripletMinSharedHitsToDrop);
       read(j, "trip_veto_quad", c.tripletVetoBySingleQuad);
       read(j, "trip_veto_fk", c.tripletVetoMaxQuadFakeScore);
