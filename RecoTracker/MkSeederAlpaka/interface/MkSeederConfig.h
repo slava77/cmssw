@@ -185,6 +185,10 @@ namespace mkseeder {
     float dupHighPtDPhi0 = 0.0008f;   // dup_hpt_dphi0
     float dupHighPtDPhi1 = 0.03f;     // dup_hpt_dphi1
     float dupHighPtDZ = 0.05f;        // dup_hpt_dz
+    // above dup_hpt_pt (0: off): the sigma of the q/pT and cot windows of the shared-hit pairs (instead of dup_sig);
+    // a shared-hit pair needs >= dup_hpt_shared shared hits that are not merged-cluster candidates (any mrg_tag bit)
+    float dupHighPtMaxSigma = 0;      // dup_hpt_sig
+    int dupHighPtMinSharedHits = 0;   // dup_hpt_shared
     int dupMergeMode = 0;             // dup_merge
     // optional (off by default): the merge's OT hits only when (bits of dup_merge_ot) 1: within
     // dup_merge_ot_sig sigma of the owner's circle and r-z line (the chain finder's OT confirmation sigmas), 2: a marked

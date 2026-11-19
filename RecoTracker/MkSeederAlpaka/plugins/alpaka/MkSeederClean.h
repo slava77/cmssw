@@ -65,6 +65,10 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     int firstEtaBin, nEtaBins;  // the no-share eta bins' range; the seeds outside it share one overflow bin (the last)
     int pass;                   // 1 or 2
     int mergedNoShare;          // a strong merged-cluster candidate hit is not a shared hit (mrg_share)
+    // above highPtThreshold: the shared-hit pairs' sigma^2 (dup_hpt_sig; 0: maxSigma2) and their minimum of shared
+    // hits that are not merged-cluster candidates (dup_hpt_shared; 0: none)
+    float highPtMaxSigma2;
+    int highPtShared;
     // the merge's OT hits (dup_merge_ot bits for this pass, 0: all; MkSeederConfig.h)
     int mergeOT;
     float mergeOTSigma2, mergeOTMaxScore, psCurvatureSigma, psCurvatureResolution;
