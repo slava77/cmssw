@@ -912,6 +912,10 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
     pc.extensionSigma = cfg.extensionSigma;
     pc.extensionWindowX[0] = cfg.extensionWindowX[0], pc.extensionWindowX[1] = cfg.extensionWindowX[1];
     pc.extensionWindowY[0] = cfg.extensionWindowY[0], pc.extensionWindowY[1] = cfg.extensionWindowY[1];
+    pc.extensionHighPtThreshold = cfg.extensionHighPtThreshold;
+    pc.extensionWindowXHighPt = cfg.extensionWindowXHighPt, pc.extensionWindowYHighPt = cfg.extensionWindowYHighPt;
+    pc.extensionAmbiguity = cfg.extensionHighPtThreshold > 0 ? cfg.extensionAmbiguity : 0;
+    pc.extensionAmbiguityDScore = cfg.extensionAmbiguityDScore;
     pc.pixelFillMode = cfg.pixelFillMode, pc.pixelFillOverlaps = cfg.pixelFillOverlaps,
     pc.pixelFillSigma = cfg.pixelFillSigma;
     for (int k = 0; k < 4; ++k)
@@ -955,6 +959,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
         C.priorSigma[a] = seederConfig.fitPriorSigma[a];
       C.priorScale = seederConfig.fitPriorScale, C.beamlineErrorRescale = seederConfig.fitBeamlineErrorRescale;
       C.beamlineAtFirstHit = seederConfig.fitBeamlineAtFirstHit;
+      C.outlierPtMin = seederConfig.refitOutlierPtMin, C.outlierChi2 = seederConfig.refitOutlierChi2;
+      C.outlierMaxHits = seederConfig.refitOutlierMaxHits;
       F.material = MaterialView(tables.material->const_view());
       F.modules = ModulesView(tables.modules->const_view());
       F.layerGeometry = layerGeometryView;

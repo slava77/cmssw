@@ -228,6 +228,11 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
         extensionBranchingMaxPixelLayers, extensionMinOTMarked;
     float extensionPathBonus;
     float extensionSigma, extensionWindowX[2], extensionWindowY[2];
+    // ext_hpt_pt > 0: at a seed helix pT >= it the windows' a-terms are ext_wx_hpt / ext_wy_hpt (ext_wx[0] / ext_wy[0]
+    // otherwise); ext_amb (needs ext_hpt_pt): a seed that takes one hit per layer (K 1) leaves a layer empty when its two
+    // best hits' scores differ by < ext_amb_ds (an ambiguous layer)
+    float extensionHighPtThreshold, extensionWindowXHighPt, extensionWindowYHighPt, extensionAmbiguityDScore;
+    int extensionAmbiguity;
     int pixelFillMode, pixelFillOverlaps;
     float pixelFillSigma, pixelFillWeights[4], pixelFillSigmaDisc;
   };
@@ -359,6 +364,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     // MkSeederConfig fitBeamlineAtFirstHit: 1 the beam-line state stays on the first hit's plane, 0 it is carried onto
     // the last hit's plane (kBeamlineLandings)
     int beamlineAtFirstHit;
+    // refit_out_pt (> 0: on), refit_out_chi2, refit_out_n: the post step's outlier removal (KernelRemoveOutliers)
+    float outlierPtMin, outlierChi2;
+    int outlierMaxHits;
   };
   struct FitInputs {
     int refitEnabled;

@@ -80,6 +80,15 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                   const uint32_t *count) {
     const auto wd = fitWorkDiv(n);
     alpaka::exec<Acc1D>(queue, wd, fit::KernelRefitSeeds{}, fit, seeds, backup, states, n, count);
+    if (fit.parameters.outlierPtMin > 0 && fit.parameters.outlierMaxHits > 0)
+      alpaka::exec<Acc1D>(queue,
+                          make_workdiv<Acc1D>(divide_up_by(n, 64u), 64u),
+                          fit::KernelRemoveOutliers{},
+                          fit,
+                          seeds,
+                          states,
+                          n,
+                          count);
     alpaka::exec<Acc1D>(
         queue, wd, fit::KernelComputeBeamlineStates{}, fit, mkseeder::SeedHitsConstView(seeds), states, n, count);
   }

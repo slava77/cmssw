@@ -225,6 +225,14 @@ namespace mkseeder {
     // path choice by the sum of (score - ext_path_bonus) over the added hits instead of the most hits first
     int extensionMinOuterTrackerHitsMarked = 0;  // ext_min_ot_mk
     float extensionPathBonus = 0;                // ext_path_bonus
+    // the extension at high pT (0: off): at a seed helix pT >= ext_hpt_pt the windows' a-terms ext_wx_hpt / ext_wy_hpt
+    // (cm, used when > 0) replace ext_wx[0] / ext_wy[0]; ext_amb 1: there, a seed extended with one hit per layer leaves a layer empty
+    // when its two best hits' scores differ by less than ext_amb_ds
+    float extensionHighPtThreshold = 0;   // ext_hpt_pt
+    float extensionWindowXHighPt = 0;     // ext_wx_hpt
+    float extensionWindowYHighPt = 0;     // ext_wy_hpt
+    int extensionAmbiguity = 0;           // ext_amb
+    float extensionAmbiguityDScore = 0.2f;  // ext_amb_ds
 
     // ---- the pixel fill
     int pixelFillMode = 0;         // pix_fill
@@ -260,6 +268,13 @@ namespace mkseeder {
     // carried onto the last hit's plane in the field at the first hit and the perigee is taken back from there in the
     // field at the last hit: a round trip in two field values that shifts dxy by about (dB/B) q r_last^2 / (2 R)
     int fitBeamlineAtFirstHit = 1;
+    // the outlier removal after the post step's refit (off at refit_out_pt 0): a kept seed with >= 5 hits, a forward
+    // pT >= refit_out_pt (GeV) and a chi2 > refit_out_chi2 loses its hit with the largest chi2 contribution (the chi2
+    // without the hit subtracted from the seed's) when that exceeds refit_out_chi2 (a pixel hit only with >= 4 pixel
+    // hits), and is refit; at most refit_out_n hits per seed
+    float refitOutlierPtMin = 0;     // refit_out_pt
+    float refitOutlierChi2 = 25.f;   // refit_out_chi2
+    int refitOutlierMaxHits = 2;     // refit_out_n
     // lps_mid_field: 1 the outer-tracker seeds' state at the last pixel hit (lastPixelStates, LST's
     // stateAtLastPixelHit) is propagated from the last hit in the field at the chord's midpoint; 0 (default) in the
     // field at the last hit, as the AnalyticalPropagator of the host LSTInputProducer
