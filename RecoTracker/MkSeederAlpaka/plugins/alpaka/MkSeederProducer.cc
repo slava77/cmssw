@@ -813,7 +813,10 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
         mkseeder::CleanParameters &C = cleanInputs_.parameters;
         C.flagFailedTriplets = c.tripletMlpRescueOuterTrackerHits > 0 && c.tripletMlpCut > 0.f;
         C.dedup = c.quadMinSharedHitsToDrop, C.dedupInner = c.innermostFirst;
-        C.nSharedHitWalk = std::clamp(5 - c.quadMinSharedHitsToDrop, 1, 4),
+        C.dedupMerged = c.mergedTagMode > 0 ? c.quadDedupMerged : 0;
+        C.dedupHighPt = c.quadDedupHighPt, C.dedupHighPtThreshold = c.quadDedupHighPtThreshold;
+        C.nSharedHitWalk = std::clamp(
+            5 - (C.dedupHighPt > 0 ? std::min(C.dedup, C.dedupHighPt) : c.quadMinSharedHitsToDrop), 1, 4),
         C.tripCleanMin = c.tripletMinSharedHitsToDrop;
         C.tripletVetoMaxQuadFakeScore = c.tripletVetoMaxQuadFakeScore;
         C.tripletVetoMaxTripletScore = c.tripletVetoMaxTripletScore;

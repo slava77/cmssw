@@ -122,6 +122,12 @@ namespace mkseeder {
     // ---- the cleaning of the quads and triplets
     int quadMinSharedHitsToDrop = 0;     // dedup (0: no quad cleaning)
     int innermostFirst = 0;              // dedup_inner
+    // the quads' cleaning in dense cores (0: off): dedup_mrg 1 / 2: the shared hits of two quads that are merged-cluster
+    // candidates (any mrg_tag bit / isStrongMergedCandidate; needs mrg_tag) count as one shared hit in total;
+    // dedup_hpt > 0: two quads whose chain-finder pTs are both >= dedup_hpt_pt (GeV) need dedup_hpt shared hits
+    int quadDedupMerged = 0;              // dedup_mrg
+    int quadDedupHighPt = 0;              // dedup_hpt
+    float quadDedupHighPtThreshold = 0;   // dedup_hpt_pt
     int tripletMinSharedHitsToDrop = 2;  // trip_clean_min
     int tripletVetoBySingleQuad = 0;     // trip_veto_quad: 1: a single kept quad must hold trip_clean_min hits
     // the triplet veto (off at 0): only a kept quad with a fake score below trip_veto_fk and

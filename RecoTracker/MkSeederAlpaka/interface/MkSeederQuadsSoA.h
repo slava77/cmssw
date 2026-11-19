@@ -17,12 +17,14 @@ namespace mkseeder {
 
   // One row per quad or triplet seed: its hits as their cluster indices (the index in the layer's HitVec), its
   // score, its fake score; a triplet that failed the triplet MLP and is kept for the extension's probe (SeederConfig
-  // trip_dnn_ext) has tripletFailedMlp set and fakeScore = score
+  // trip_dnn_ext) has tripletFailedMlp set and fakeScore = score; a quad's pT from the circle of its first three hits
+  // (the chain finder's helix; the cleaning's dedup_hpt; triplet seeds 0)
   GENERATE_SOA_LAYOUT(MkSeederQuadsLayout,
                       SOA_EIGEN_COLUMN(MkSeederQuadLayers, layers),
                       SOA_EIGEN_COLUMN(MkSeederQuadHits, hits),
                       SOA_COLUMN(float, score),
                       SOA_COLUMN(float, fakeScore),
+                      SOA_COLUMN(float, pt),
                       SOA_COLUMN(uint8_t, tripletFailedMlp))
 
   // One row per kept seed in the cleaning's output order (its label): the quad's columns with its hits as their

@@ -152,12 +152,14 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     uint32_t hits[4];
     float score, fakeScore;
     uint8_t tripletFailedMlp = 0;
+    float pt = 0;  // a quad's: the chain finder's helix pT (triplet seeds 0)
   };
   ALPAKA_FN_HOST_ACC inline void storeQuad(QuadsView quads, uint32_t i, const Quad &q) {
     auto row = quads[i];
     for (int k = 0; k < 4; ++k)
       row.layers()(k) = q.layers[k], row.hits()(k) = q.hits[k];
     row.score() = q.score, row.fakeScore() = q.fakeScore, row.tripletFailedMlp() = q.tripletFailedMlp;
+    row.pt() = q.pt;
   }
 
   // The chain finder's constants that depend on the event (its beam spot and hit counts)
