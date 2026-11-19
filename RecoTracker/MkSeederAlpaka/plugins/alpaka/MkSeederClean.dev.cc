@@ -210,7 +210,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                           uint32_t cap,
                           const uint32_t *count,
                           SeedHelicesView helices,
-                          float bField) {
+                          float bField,
+                          bool innerState) {
     if (cap == 0)
       return;
     alpaka::exec<Acc1D>(queue,
@@ -221,7 +222,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                         cap,
                         count,
                         helices,
-                        bField);
+                        bField,
+                        innerState ? 1 : 0);
   }
 
   void buildProbeSeeds(Queue &queue,

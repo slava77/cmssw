@@ -27,12 +27,14 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                    mkseeder::KeptSeedsConstView seeds,
                    mkseeder::SeedStatesView out,
                    uint32_t n,
-                   const uint32_t *skip) {
+                   const uint32_t *skip,
+                   bool withBeamline) {
     if (n == 0)
       return;
+    const int bl = withBeamline ? 1 : 0;
     if (!skip) {
       const uint32_t *all = nullptr;
-      alpaka::exec<Acc1D>(queue, fitWorkDiv(n), fit::KernelFitQuads{}, fit, seeds, out, n, all, all);
+      alpaka::exec<Acc1D>(queue, fitWorkDiv(n), fit::KernelFitQuads{}, fit, seeds, out, n, all, all, bl);
       return;
     }
     // the seeds to fit as a list (the skipped ones out of the lane groups)
@@ -52,7 +54,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                         out,
                         n,
                         static_cast<const uint32_t *>(rows.data()),
-                        static_cast<const uint32_t *>(nRows.data()));
+                        static_cast<const uint32_t *>(nRows.data()),
+                        bl);
   }
 
   void markDroppedProbes(

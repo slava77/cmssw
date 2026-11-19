@@ -1122,10 +1122,12 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
       mkseeder::markDroppedProbes(
           queue, SeedHitsConstView(probe->const_view()), &cleanCounters_->data()->nProbes, nP, fitSkip->data());
     }
+    // dup_inner: the fits also with their backward pass (the state on the first hit's plane) for the helices
+    const bool dupInner = seederConfig_->dupInnerState > 0;
     std::optional<mkseeder::MkSeederSeedStatesDeviceCollection> fits;
     fits.emplace(queue, int32_t(nK));
     mkseeder::fitSeedHits(
-        queue, fitInputs_, kept, SeedStatesView(fits->view()), nK, fitSkip ? fitSkip->data() : nullptr);
+        queue, fitInputs_, kept, SeedStatesView(fits->view()), nK, fitSkip ? fitSkip->data() : nullptr, dupInner);
     std::optional<mkseeder::MkSeederSeedHelicesDeviceCollection> helices;
     helices.emplace(queue, int32_t(nK));
     mkseeder::computeSeedHelices(queue,
@@ -1134,7 +1136,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
                                  nK,
                                  nullptr,
                                  SeedHelicesView(helices->view()),
-                                 fitInputs_.parameters.bField);
+                                 fitInputs_.parameters.bField,
+                                 dupInner);
     // the first duplicate cleaning: the post step's input (nK rows, its count on the device) with its quality
     std::optional<mkseeder::MkSeederSeedsDeviceCollection> postSeeds;
     postSeeds.emplace(queue, int32_t(nK), int32_t(nK), int32_t(nK), 1, 1);
@@ -1171,7 +1174,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
                                  nK,
                                  nPost,
                                  SeedHelicesView(postHelices->view()),
-                                 fitInputs_.parameters.bField);
+                                 fitInputs_.parameters.bField,
+                                 dupInner);
     makeFinalSeeds(nK);
     {
       mkseeder::DupInputs v = dupInputs(2);

@@ -173,6 +173,11 @@ namespace mkseeder {
     float dupNoShareMaxDZ = 0;                 // dup_ns_dz
     int dupNoShareMerge = 1;                   // dup_ns_merge
     float dupNoShareMaxResidual = 0;           // dup_ns_res, cm
+    // dup_inner: the duplicate cleanings' helix parameters (phi0, z0, q/pT, cot and their variances) of 1 (default)
+    // the backward fit's state at the seed's first hit taken to its closest approach to (0, 0) in xy (in the field at
+    // the first hit; the first cleaning runs the backward pass on its input for it), 0 the forward fit's state at the
+    // last hit swung to there in the constant field mkfit::Config::Bfield (the former parameters)
+    int dupInnerState = 1;
 
     // ---- the outer-tracker extension
     int extendIntoOuterTracker = 0;                       // ext_ot

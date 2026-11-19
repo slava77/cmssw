@@ -130,7 +130,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                           uint32_t cap,
                           const uint32_t *count,
                           mkseeder::SeedHelicesView helices,
-                          float bField);
+                          float bField,
+                          bool innerState);
 
 }  // namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder
 
