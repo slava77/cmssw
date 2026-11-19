@@ -168,6 +168,7 @@ namespace mkseeder {
       read(j, "dup_ns_dz", c.dupNoShareMaxDZ);
       read(j, "dup_ns_merge", c.dupNoShareMerge);
       read(j, "dup_ns_res", c.dupNoShareMaxResidual);
+      read(j, "dup_inner", c.dupInnerState);
       read(j, "lps_mid_field", c.lastPixelStateMidField);
 
       read(j, "ps_mark", c.psMark.mode);

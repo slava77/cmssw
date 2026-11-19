@@ -13,6 +13,8 @@
 #include "HeterogeneousCore/AlpakaInterface/interface/config.h"
 #include "HeterogeneousCore/AlpakaInterface/interface/workdivision.h"
 
+#include "RecoTracker/MkFitAlpakaMath/interface/math/TkBfield.h"
+
 #include "MkSeederClean.h"
 #include "MkSeederDeviceTypes.h"
 #include "MkSeederPhysicsConstants.h"
@@ -533,8 +535,12 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
     }
   };
 
-  // The duplicate cleaning's helix parameters of a fitted state (mkFit's CCS parameters x, y, z, 1/pT, phi, theta); zeros
-  // for a failed fit (checkFitOk); the first *count (nullptr: cap) seeds
+  // The duplicate cleaning's helix parameters of a fitted state (mkFit's CCS parameters x, y, z, 1/pT, phi, theta): the
+  // circle swung to its closest approach to (0, 0) in xy (phi0, z0), q/pT, cot(theta) and their variances; zeros for a
+  // failed fit (checkFitOk); the first *count (nullptr: cap) seeds. innerState 0: the forward fit's state at the last
+  // hit, in the constant field bField; innerState 1: the backward fit's state on the first hit's plane (the beam-line
+  // state, where hasBeamlineState; else the forward state), in the field at the state's position (TkBfield's Bz): the
+  // swing to the closest approach is then over the first hit's radius only
   class KernelComputeSeedHelices {
   public:
     template <typename TAcc>
@@ -544,17 +550,21 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
                                   uint32_t cap,
                                   const uint32_t *count,
                                   SeedHelicesView helices,
-                                  float bField) const {
+                                  float bField,
+                                  int innerState) const {
       const uint32_t n = count && *count < cap ? *count : cap;
       for (uint32_t i : cms::alpakatools::uniform_elements(acc, n)) {
         const auto t = states[i];
         float qpt = 0, cot = 0, phi0 = 0, z0 = 0, eta = 0, vqpt = 0, vcot = 0;
         if (!checkFitOk || t.fitOk()) {
-          const int q = t.charge();
-          const auto par = t.parameters();
+          const bool inner = innerState && t.hasBeamlineState();
+          const int q = inner ? t.beamlineCharge() : t.charge();
+          const auto par = inner ? t.beamlineParameters() : t.parameters();
+          const auto cov = inner ? t.beamlineCovariance() : t.covariance();
           const float phi = par(4), th = par(5);
           const float sth = alpaka::math::sin(acc, th);
-          const float R = 1.f / (par(3) * kSolOver100 * bField);
+          const float bz = inner ? ::mkfitdev::field::tkBz(par(0), par(1), par(2)) : bField;
+          const float R = 1.f / (par(3) * kSolOver100 * bz);
           const float cx = par(0) + q * R * alpaka::math::sin(acc, phi),
                       cy = par(1) - q * R * alpaka::math::cos(acc, phi);
           const float rc = std::hypot(cx, cy);
@@ -566,8 +576,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
           phi0 = phi + q * alpha;
           z0 = par(2) - cot * R * alpha;
           qpt = q * par(3);
-          vqpt = t.covariance()(9);
-          vcot = t.covariance()(20) / (sth * sth * sth * sth);
+          vqpt = cov(9);
+          vcot = cov(20) / (sth * sth * sth * sth);
         }
         auto h = helices[i];
         h.qOverPt() = qpt, h.cot() = cot, h.phi0() = phi0, h.z0() = z0, h.eta() = eta, h.varQOverPt() = vqpt;

@@ -354,6 +354,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
   // rows (nullptr: all): the kept seeds to fit, the first *nRows entries (a subset of the n, see KernelFitRowList); the
   // lanes take them in that order and write their row's state. Each lane's fit is independent of the other lanes'
   // (element-wise MPlex arithmetic), so a seed's fit does not depend on the seeds that share its lane group.
+  // withBeamline: also the backward pass of a fitted seed (beamlines(): its state on the first hit's plane, for the
+  // first duplicate cleaning's inner helix parameters); hasBeamlineState is written for every fitted row
   class KernelFitQuads {
   public:
     template <typename TAcc>
@@ -363,7 +365,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
                                   SeedStatesView out,
                                   uint32_t n,
                                   const uint32_t *rows,
-                                  const uint32_t *nRows) const {
+                                  const uint32_t *nRows,
+                                  int withBeamline) const {
       const uint32_t m = rows ? *nRows : n;
       for (uint32_t g : cms::alpakatools::uniform_elements(acc, laneGroups(n))) {
         if (g * kLanes >= m)
@@ -387,12 +390,26 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
         float par[kLanes][6], err[kLanes][21], chi2[kLanes];
         int chg[kLanes];
         fitSeeds<kLanes, 4>(acc, fitInputs, lay, dh, nh, ok, par, err, chg, chi2);
+        bool bl[kLanes];
+        int nBl[kLanes];
+        float blPar[kLanes][6], blErr[kLanes][21];
+        int blChg[kLanes];
+        for (int l = 0; l < kLanes; ++l)
+          nBl[l] = withBeamline && nh[l] > 0 && ok[l] ? nh[l] : 0, bl[l] = false;
+        if (withBeamline)
+          beamlines<kLanes, 4>(fitInputs, lay, dh, nBl, par, err, chg, bl, blPar, blErr, blChg);
         for (int l = 0; l < kLanes; ++l) {
           const uint32_t i = g * kLanes + l;
           if (i >= m)
             break;
           out.fitOk(row[l]) = ok[l] ? 1 : 0;
           storeState(out, row[l], par[l], err[l], chg[l], chi2[l]);
+          if (withBeamline) {
+            const bool hasBl = nBl[l] > 0 && bl[l];
+            out.hasBeamlineState(row[l]) = hasBl ? 1 : 0;
+            if (hasBl)
+              storeBeamlineState(out, row[l], blPar[l], blErr[l], blChg[l]);
+          }
         }
       }
     }
@@ -409,7 +426,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
         flags[k] = skip[k] ? 0u : 1u;
         if (skip[k]) {
           const float p0[6] = {}, e0[21] = {};
-          out.fitOk(k) = 0;
+          out.fitOk(k) = 0, out.hasBeamlineState(k) = 0;
           storeState(out, k, p0, e0, 0, 0.f);
         }
       }

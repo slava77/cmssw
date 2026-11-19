@@ -50,7 +50,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                    mkseeder::KeptSeedsConstView seeds,
                    mkseeder::SeedStatesView out,
                    uint32_t n,
-                   const uint32_t *skip = nullptr);
+                   const uint32_t *skip = nullptr,
+                   bool withBeamline = false);
   // skip[label] = 1 for the probe items (the first min(*nProbes, cap) rows of probe) that the probe's extension dropped:
   // fitSeedHits() need not fit them (the first duplicate cleaning drops their labels; fitOk 0, a zero state), and fits
   // the others as a compact list

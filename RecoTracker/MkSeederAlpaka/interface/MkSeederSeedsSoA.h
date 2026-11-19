@@ -60,8 +60,9 @@ namespace mkseeder {
                       SOA_EIGEN_COLUMN(MkSeederStateParameters, beamlineParameters),
                       SOA_EIGEN_COLUMN(MkSeederStateCovariance, beamlineCovariance))
 
-  // One row per seed: the helix of its state at the beam line for the duplicate cleaning: q /
-  // pT, cot(theta), phi0, z0, eta and the variances of q / pT and cot(theta)
+  // One row per seed: the helix of its state at its closest approach to (0, 0) in xy for the duplicate cleaning (from
+  // the backward fit's first-hit state, or the forward fit's last-hit state: MkSeederConfig dupInnerState): q / pT,
+  // cot(theta), phi0, z0, eta and the variances of q / pT and cot(theta)
   GENERATE_SOA_LAYOUT(MkSeederSeedHelicesLayout,
                       SOA_COLUMN(float, qOverPt),
                       SOA_COLUMN(float, cot),
