@@ -143,6 +143,11 @@ namespace mkseeder {
     // clf_lorentz, pixels: the classifier's expected cluster size x on the barrel pixel layers 2-4 gets this Lorentz
     // drift width added (pix_dsx features; 0: none, as the first 6L classifier was trained)
     float classifierLorentzSizeX = 0;
+    // clf_ext 1 (default): the classifier's fit features appended for the v5 model (MkSeederSeedFeaturesSoA.h kFwdPt ..
+    // kHitChi2MaxOT: the forward state, the perigee, their differences, the fits' chi2; one more forward and backward
+    // pass per final seed); 0: they stay kSeedFeatureNone (only for a model with the 49 inputs of v3, which does not
+    // read them: saves the passes)
+    int classifierExtendedFeatures = 1;
     float d0MaxOuterTrackerThird = 0;          // d0_max_ot, cm (> 0): stage c's d0 term on an outer-tracker position
     float tripletMlpCut = 0;                   // trip_dnn
     int tripletMlpRescueOuterTrackerHits = 0;  // trip_dnn_ext

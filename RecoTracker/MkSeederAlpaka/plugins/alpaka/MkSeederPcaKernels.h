@@ -500,6 +500,46 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
     }
   };
 
+  // the other hits of hit h's layer (binned) within kNearDPhi in phi and kNearDQ in q (z on a barrel layer, r on a disc):
+  // the bins of the window, at most kNearMaxQBins q bins; kNone on a layer that is not binned
+  constexpr float kNearDPhi = 3e-3f, kNearDQ = 0.3f;
+  constexpr int kNearMaxQBins = 16;
+  template <typename TAcc>
+  ALPAKA_FN_ACC inline float nearHits(const TAcc &acc, const ClassifierFeatureInputs &v, int lay, uint32_t h) {
+    const auto lg = v.layerGeometry[lay];
+    if (!lg.isBinned() || lg.nQBins() <= 0)
+      return kNone;
+    const float phi = v.hits.phi(h), q = lg.isDisc() ? v.hits.r(h) : v.hits.z(h);
+    auto qBin = [&](float x) {
+      return x <= lg.qAxisMin()               ? 0
+             : x >= lg.qAxisLastBinHighEdge() ? lg.qLastBin()
+                                              : alpaka::math::min(acc, int((x - lg.qAxisMin()) * lg.qAxisScale()),
+                                                                  int(lg.qLastBin()));
+    };
+    constexpr int kMask = ::mkseeder::kNPhiBins - 1;
+    auto phiBin = [&](float x) { return int(alpaka::math::floor(acc, (x - lg.phiAxisMin()) * lg.phiAxisScale())); };
+    const int q0 = qBin(q - kNearDQ), q1 = alpaka::math::min(acc, qBin(q + kNearDQ), q0 + kNearMaxQBins - 1);
+    const int p0 = phiBin(phi - kNearDPhi), p1 = phiBin(phi + kNearDPhi);
+    const uint32_t first = v.layers.firstHit(lay), bin0 = v.layers.firstBinStart(lay);
+    int n = 0;
+    for (int qb = q0; qb <= q1; ++qb)
+      for (int pb = p0; pb <= p1 && pb <= p0 + 8; ++pb) {
+        const uint32_t b = bin0 + uint32_t(qb) * ::mkseeder::kNPhiBins + uint32_t(pb & kMask);
+        for (uint32_t r = first + v.binStarts.start(b), r1 = first + v.binStarts.start(b + 1); r < r1; ++r) {
+          if (r == h)
+            continue;
+          float dphi = v.hits.phi(r) - phi;
+          if (dphi > float(M_PI))
+            dphi -= 2.f * float(M_PI);
+          else if (dphi < -float(M_PI))
+            dphi += 2.f * float(M_PI);
+          const float dq = (lg.isDisc() ? v.hits.r(r) : v.hits.z(r)) - q;
+          n += alpaka::math::abs(acc, dphi) < kNearDPhi && alpaka::math::abs(acc, dq) < kNearDQ;
+        }
+      }
+    return n;
+  }
+
   class KernelComputeClassifierFeatures {
   public:
     template <typename TAcc>
@@ -510,8 +550,12 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
         auto O = v.features.inputs(i);
         for (int k = kNHits; k <= kMaxSharedHits; ++k)
           O(k) = kNone;
-        for (int k = kPSNOTP; k < kNFeatures; ++k)
+        for (int k = kPSNOTP; k < kNV3Features; ++k)
           O(k) = kNone;
+        // the fit features (filled after this kernel with clf_ext)
+        for (int k = kFwdPt; k <= kHitChi2MaxOT; ++k)
+          O(k) = kNone;
+        O(kNSharingSeedsFirstTwo) = O(kNNearHitsFirst) = O(kNNearHitsSecond) = kNone;
         v.features.nMergedCandidates(i) = 0;
         const auto ps = v.seeds[i];
         if (!ps.isKept())
@@ -736,7 +780,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
         }
         // the sharing: the other seeds (with >= shareMinHits hits) on this seed's hits; per other seed j the number of
         // hits it shares, counted at j's first shared hit (in this seed's hit order)
-        int nshare1 = 0, nshare2 = 0, share_max = 0;
+        int nshare1 = 0, nshare2 = 0, share_max = 0, nshare12 = 0;
         for (int k = 0; k < nh; ++k) {
           const uint32_t h = ps.hitRows()(k);
           for (const uint32_t *e = v.hitSeeds->begin(h), *e1 = v.hitSeeds->end(h); e < e1; ++e) {
@@ -760,11 +804,18 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
             if (!first)
               continue;
             ++nshare1;
+            nshare12 += k < 2;
             nshare2 += c >= 2;
             share_max = std::max(share_max, c);
           }
         }
         O(kNSharingSeeds) = nshare1, O(kNSharingSeeds2Hits) = nshare2, O(kMaxSharedHits) = share_max;
+        O(kNSharingSeedsFirstTwo) = nshare12;
+        // the density around the first two hits
+        if (nh >= 1)
+          O(kNNearHitsFirst) = nearHits(acc, v, ps.hitLayers()(0), ps.hitRows()(0));
+        if (nh >= 2)
+          O(kNNearHitsSecond) = nearHits(acc, v, ps.hitLayers()(1), ps.hitRows()(1));
       }  // for (i : seeds)
     }  // KernelComputeClassifierFeatures::operator()
   };  // class KernelComputeClassifierFeatures

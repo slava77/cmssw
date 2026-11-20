@@ -1252,7 +1252,11 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
       nv.psMark = seederConfig_->psMark.mode, nv.layers = postInputs_.layers, nv.otHits = postInputs_.otHits;
       nv.perigee = pv.perigee, nv.psCurvatureResolution = seederConfig_->psCurvatureResolution;
       nv.states = pv.states;
+      nv.binStarts = finderInputs_[0].binStarts;
       mkseeder::computeClassifierFeatures(queue, nv);
+      // clf_ext: the fit features of the v5 classifier (one more forward and backward pass per final seed)
+      if (seederConfig_->classifierExtendedFeatures)
+        mkseeder::computeFitFeatures(queue, fitInputs_, pv);
       // sel_pt_lst: the seeds LST's pLS acceptance drops, not selected (isDropped, after the sharing features)
       if (seederConfig_->selectionPtMin > 0.f)
         mkseeder::applySelectionPtCut(queue,

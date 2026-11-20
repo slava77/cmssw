@@ -144,6 +144,7 @@ namespace mkseeder {
       read(j, "min_pix", c.minPixelHits);
       read(j, "min_pix_ot", c.minPixelHitsOuterTrackerThird);
       read(j, "clf_lorentz", c.classifierLorentzSizeX);
+      read(j, "clf_ext", c.classifierExtendedFeatures);
       read(j, "d0_max_ot", c.d0MaxOuterTrackerThird);
       read(j, "trip_dnn", c.tripletMlpCut);
       read(j, "trip_dnn_ext", c.tripletMlpRescueOuterTrackerHits);

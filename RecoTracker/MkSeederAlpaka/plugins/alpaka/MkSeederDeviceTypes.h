@@ -426,8 +426,10 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     float psCurvatureResolution = 0.25f;
     // the final seeds' states: the forward fit's state at the last hit (parameters, covariance, charge) and, with
     // hasBeamlineState, the backward fit's state on the first hit's plane (beamline*; its beam-line closest approach
-    // is the perigee above); not read by the current features
+    // is the perigee above); read by the fit features (clf_ext, MkSeederFitFeatureKernels.h)
     SeedStatesConstView states;
+    // the density features (n_near0, n_near1): the layers' bin starts (layers: firstHit, firstBinStart)
+    BinStartsView binStarts;
   };
 }  // namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder
 
