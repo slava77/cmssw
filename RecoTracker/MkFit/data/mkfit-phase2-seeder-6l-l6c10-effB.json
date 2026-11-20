@@ -1712,6 +1712,15 @@
         -1.55,
         -1.55
     ],
+    "pt_cut_c": 0.4,
+    "pt_cut_fit": 0.7,
+    "pt_cut_fit_nsig": 2,
+    "pt_cut_post": 0.78,
+    "pt_cut_post_nsig": 2,
+    "sel_pt_lst": 0.8,
+    "sel_pt_lst_nsig": 2,
+    "sel_pt_lst_margin": 0.02,
+    "clf_ext": 1,
     "fk_ot2_lsig": 2.0,
     "fk_ot2_lgate": 3.0,
     "fk_ot_lsx": [
