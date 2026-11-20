@@ -63,6 +63,7 @@
        work item) on the CPU backends: as in MkFitAlpaka's CPU build, -fno-trapping-math (if-conversion and
        vectorization of the per-slot loops) and -fopenmp-simd (MPLEX_SIMD) -->
   <flags CXXFLAGS="-fno-trapping-math -fopenmp-simd" file="MkSeederFit.dev.cc"/>
+  <flags CXXFLAGS="-fno-trapping-math -fopenmp-simd" file="MkSeederFitFeatures.dev.cc"/>
   <!-- not for ROCm (OpenMP device-runtime calls in the device code; MPLEX_SIMD is empty under clang), as in
        RecoTracker/MkFitAlpaka; product-level: a file-level REM_ROCM_HOST_CXXFLAGS is not applied -->
   <flags REM_ROCM_HOST_CXXFLAGS="-fopenmp-simd"/>

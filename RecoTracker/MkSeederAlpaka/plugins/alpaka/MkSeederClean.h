@@ -138,6 +138,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                              mkseeder::SeedClusterIndicesView out);
   // their other classifier features (MkSeederPcaKernels.h); the sharing's lists allocated here
   void computeClassifierFeatures(Queue &queue, mkseeder::ClassifierFeatureInputs v);
+  // clf_ext: their fit features (MkSeederFitFeatureKernels.h; after computeSeedPerigees)
+  void computeFitFeatures(Queue &queue, mkseeder::FitInputs const &fit, mkseeder::PcaInputs const &v);
 
   // per fitted seed (fitOk; the post step's states: all) of the first *count (nullptr: cap) its helix (device trig,
   // equal to the host libm's up to float rounding)

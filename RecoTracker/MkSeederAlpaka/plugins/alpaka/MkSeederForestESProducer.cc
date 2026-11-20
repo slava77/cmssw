@@ -35,12 +35,14 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
 
     std::unique_ptr<::mkseeder::MkSeederForestHostCollection> produce(TrackerRecoGeometryRecord const &) {
       auto forest = std::make_unique<::mkseeder::MkSeederForestHostCollection>(::mkseeder::readMkSeederForest(path_));
-      // the model takes all the features or only the base ones (without the PS-module features)
+      // the model takes all the features, the v3 model's (without the ones appended for v5) or only the base ones
+      // (without the PS-module features either)
+      namespace sf = ::mkseeder::seedfeature;
       if (const int n = forest->const_view().nodes().nFeatures();
-          n != ::mkseeder::seedfeature::kNFeatures && n != ::mkseeder::seedfeature::kNBaseFeatures)
+          n != sf::kNFeatures && n != sf::kNV3Features && n != sf::kNBaseFeatures)
         throw cms::Exception("Configuration")
             << "MkSeederForestESProducer: the model " << path_ << " takes " << n << " features, the seeds have "
-            << ::mkseeder::seedfeature::kNFeatures << " (or " << ::mkseeder::seedfeature::kNBaseFeatures
+            << sf::kNFeatures << " (or " << sf::kNV3Features << " as the v3 model, " << sf::kNBaseFeatures
             << " without the PS ones)";
       return forest;
     }

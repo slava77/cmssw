@@ -37,6 +37,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
         const int depth = nodes.depth();
         const uint32_t nSplits = (1u << depth) - 1, nLeaves = 1u << depth;
         const double baseMargin = nodes.baseMargin();
+        // the model's inputs: the first nFeatures (a v3 model reads the first kNV3Features)
+        const int nFeatures = alpaka::math::min(acc, int(nodes.nFeatures()), int(kNFeatures));
         // the model's input f of seed i (the z mirror image with zFold)
         auto zSign = [&](uint32_t i) {
           const auto inputs = features.inputs(i);
@@ -66,8 +68,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
             for (int b = 0; b < nb; ++b) {
               const auto inputs = features.inputs(blk[b]);
               const float zs = zSign(blk[b]);
-              for (int f = 0; f < kNFeatures; ++f)
-                x[b][f] = (f == kDz || f == kFirstHitZ || f == kLastHitZ) ? zs * inputs(f) : inputs(f);
+              for (int f = 0; f < nFeatures; ++f)
+                x[b][f] = isZFolded(f) ? zs * inputs(f) : inputs(f);
               margin[b] = baseMargin;
             }
             const float *thr = nodes.threshold().data();
@@ -118,7 +120,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
               for (int level = 0; level < depth; ++level) {
                 const uint32_t node = first + h;
                 const int f = nodes.feature(node);
-                const float x = (f == kDz || f == kFirstHitZ || f == kLastHitZ) ? zs * inputs(f) : inputs(f);
+                const float x = isZFolded(f) ? zs * inputs(f) : inputs(f);
                 const uint32_t right = isNaN(x) ? nodes.nanGoesRight(node) : uint32_t(!(x < nodes.threshold(node)));
                 h = 2 * h + 1 + right;
               }

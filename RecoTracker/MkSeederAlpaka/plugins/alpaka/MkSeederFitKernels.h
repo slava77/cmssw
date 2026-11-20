@@ -198,7 +198,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
 
   // the fit of up to N seeds (lane l: n[l] hits lay[l][k], dh[l][k] in fit order; n[l] = 0: no seed): the helix
   // state at the first hit with the prior covariance, then the propagation to and the update with each hit; a lane
-  // stops at a step whose state is not finite. ok, par, err, chg, chi2 per lane with a seed
+  // stops at a step whose state is not finite. ok, par, err, chg, chi2 per lane with a seed; hitChi2Out (optional):
+  // each hit's chi2 increment (the hits of a stopped lane after its stop are not written)
   template <idx_t N, int kMaxHits, typename TAcc>
   ALPAKA_FN_ACC inline void fitSeeds(const TAcc &acc,
                                      const FitInputs &F,
@@ -209,7 +210,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
                                      float (*parOut)[6],
                                      float (*errOut)[21],
                                      int *chgOut,
-                                     float *chi2Out) {
+                                     float *chi2Out,
+                                     float (*hitChi2Out)[kMaxHits] = nullptr) {
     const FitParameters &P = F.parameters;
     Lanes<N> s;
     bool live[N];
@@ -253,9 +255,11 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
       for (int l = 0; l < N; ++l) {
         if (!on[l])
           continue;
-        if (s.finite(l, Lanes<N>::kFitStep))
+        if (s.finite(l, Lanes<N>::kFitStep)) {
           chi2(l, 0, 0) += c2(l, 0, 0);
-        else
+          if (hitChi2Out)
+            hitChi2Out[l][k] = c2(l, 0, 0);
+        } else
           live[l] = false;
       }
     }

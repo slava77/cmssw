@@ -6,8 +6,9 @@
 //  - MkFitSeedWrapper: for every seed the state (parameters, errors, charge), chi2, score, label, hits (index, layer) and the
 //    seeder's quality records. Used for the main product and the "beamline" copy.
 //  - std::vector<float> / std::vector<int>: the raw values (the classified seeds' "scores" and "mkFitIndices").
-//  - the seeder's products (MkSeederProducer, on the host): the final seeds' perigees ("perigee") and the classifier's
-//    features ("features") of the first nOutput seeds.
+//  - the seeder's products (MkSeederProducer, on the host): the final seeds' perigees ("perigee"; "perigeeNoCov" without
+//    the covariance) and the classifier's features ("features": the v3 model's first 49 with the flags; "features5":
+//    the ones appended for v5) of the first nOutput seeds; with dumpFile also the perigees' values.
 //  - TrajectorySeedCollection: the starting state (local parameters, errors, detector, side), the direction and the
 //    hits (detector, local position and error).
 //  - reco::TrackCollection: perigee parameters, covariance, chi2, hit counts, algorithm and the seed reference.
@@ -144,7 +145,7 @@ namespace {
   }
 
   // the perigees of the first n seeds
-  Result hashPerigee(mkseeder::MkSeederSeedsHostCollection const& seeds, uint32_t n) {
+  Result hashPerigee(mkseeder::MkSeederSeedsHostCollection const& seeds, uint32_t n, bool withCovariance = true) {
     Hasher h;
     h.add<uint64_t>(n);
     auto const perigee = seeds.const_view().perigee();
@@ -157,21 +158,27 @@ namespace {
         h.add<float>(perigee.vertex(i)(k));
       for (int k = 0; k < 3; ++k)
         h.add<float>(perigee.momentum(i)(k));
-      for (int k = 0; k < 15; ++k)
+      for (int k = 0; k < 15 && withCovariance; ++k)
         h.add<float>(perigee.covariance(i)(k));
     }
     return {n, h.value()};
   }
 
   // the classifier's features of the first n seeds
-  Result hashFeatures(mkseeder::MkSeederSeedFeaturesHostCollection const& features, uint32_t n) {
+  // the classifier's features of the first n seeds: the v3 model's (the first kNV3Features) with the flags, or (v5 1)
+  // the features appended for the v5 model
+  Result hashFeatures(mkseeder::MkSeederSeedFeaturesHostCollection const& features, uint32_t n, bool v5 = false) {
     Hasher h;
     h.add<uint64_t>(n);
     auto const view = features.const_view();
     for (uint32_t i = 0; i < n; ++i) {
-      h.add<uint8_t>(view.isDropped(i));
-      h.add<uint8_t>(view.hasStateAtBeamline(i));
-      for (int k = 0; k < mkseeder::seedfeature::kNFeatures; ++k)
+      if (!v5) {
+        h.add<uint8_t>(view.isDropped(i));
+        h.add<uint8_t>(view.hasStateAtBeamline(i));
+      }
+      for (int k = v5 ? mkseeder::seedfeature::kNV3Features : 0;
+           k < (v5 ? mkseeder::seedfeature::kNFeatures : mkseeder::seedfeature::kNV3Features);
+           ++k)
         h.add<float>(view.inputs(i)(k));
     }
     return {n, h.value()};
@@ -298,7 +305,9 @@ void MkFitSeedWrapperHasher::analyze(edm::StreamID, edm::Event const& iEvent, ed
   for (size_t k = 0; k < seedsSoA_.size(); ++k) {
     uint32_t const n = iEvent.get(seedCounters_[k].second)->nOutput;
     record(seedsSoA_[k].first + ":perigee", ev, hashPerigee(iEvent.get(seedsSoA_[k].second), n));
+    record(seedsSoA_[k].first + ":perigeeNoCov", ev, hashPerigee(iEvent.get(seedsSoA_[k].second), n, false));
     record(features_[k].first + ":features", ev, hashFeatures(iEvent.get(features_[k].second), n));
+    record(features_[k].first + ":features5", ev, hashFeatures(iEvent.get(features_[k].second), n, true));
   }
   if (dump_.is_open() && nDumped_++ < dumpEvents_) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -308,6 +317,22 @@ void MkFitSeedWrapperHasher::analyze(edm::StreamID, edm::Event const& iEvent, ed
       dump(ev, product, iEvent.get(token));
     for (auto const& [product, token] : ints_)
       dump(ev, product, iEvent.get(token));
+    // the perigees (status, charge, vertex, momentum, covariance)
+    for (size_t k = 0; k < seedsSoA_.size(); ++k) {
+      auto const perigee = iEvent.get(seedsSoA_[k].second).const_view().perigee();
+      uint32_t const n = iEvent.get(seedCounters_[k].second)->nOutput;
+      for (uint32_t i = 0; i < n; ++i) {
+        dump_ << ev << " " << seedsSoA_[k].first << ":perigee " << i << " " << int(perigee.status(i)) << " "
+              << int(perigee.charge(i)) << std::hexfloat;
+        for (int c = 0; c < 3; ++c)
+          dump_ << " " << perigee.vertex(i)(c);
+        for (int c = 0; c < 3; ++c)
+          dump_ << " " << perigee.momentum(i)(c);
+        for (int c = 0; c < 15; ++c)
+          dump_ << " " << perigee.covariance(i)(c);
+        dump_ << std::defaultfloat << "\n";
+      }
+    }
     for (size_t k = 0; k < features_.size(); ++k)
       dump(ev,
            features_[k].first + ":features",
