@@ -1610,12 +1610,12 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
   };
 
   // ---- stage c at position p
-  // One work item per (candidate, q-bin row): items r < kRows - 1 take row r of the candidate's window, the last one
-  // the rest, so a wide window (barrel doublets on the first discs) is spread over kRows threads. A candidate with a
-  // triplet sets its found flag; KernelExtendToTripletsMiss forwards the others.
+  // One work item per candidate (its whole window; splitting a wide window over 4 items per candidate repeated the
+  // candidate's prologue in each item and was 6 % slower at the GPU plateau). A candidate with a triplet sets its found
+  // flag; KernelExtendToTripletsMiss forwards the others.
   class KernelExtendToTriplets {
   public:
-    static constexpr uint32_t kRows = 4, kStage = 64;
+    static constexpr uint32_t kStage = 64;
     template <typename TAcc>
     ALPAKA_FN_ACC void operator()(const TAcc &acc, ChainFinderInputs finder, Queues candidateQueues, int p) const {
       if constexpr (kCpuAcc<TAcc>) {
@@ -1654,7 +1654,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
       };
       const uint32_t tb = alpaka::getIdx<alpaka::Block, alpaka::Threads>(acc)[0u];
       const uint32_t nth = alpaka::getWorkDiv<alpaka::Block, alpaka::Threads>(acc)[0u];
-      const uint32_t nItems = nc * kRows;
+      const uint32_t nItems = nc;
       auto &roundFirst = alpaka::declareSharedVar<uint32_t, __COUNTER__>(acc);
       // this thread's item of the block's next round (the round's first item >= nItems: none left)
       auto nextItem = [&]() {
@@ -1668,7 +1668,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
         stage.flush(acc, candidateQueues, q3(finder, 0), route);
         if (wj >= nItems)
           continue;
-        const uint32_t j = wj / kRows, row = wj % kRows;
+        const uint32_t j = wj;
         Candidate c;
         if (!readCandidate(candidateQueues, q2(finder, p), j, c))
           continue;
@@ -1700,10 +1700,6 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
             const float wcphi = d0c * alpaka::math::abs(acc, 1 / rfar - (iA + (iB - iA) * tfar)) + w.phiWindowC();
             BinRange qc =
                 qBinRangePadded(acc, Tg, std::min(cq0, cq1) - w.qWindowC(), std::max(cq0, cq1) + w.qWindowC());
-            // this item's rows
-            qc.first += row;
-            if (row + 1 < kRows)
-              qc.last = std::min(qc.last, qc.first + 1);
             if (qc.first >= qc.last)
               continue;
             const float dcp = wrapPhiFloor(acc, cp1 - cp0), cmid = cp0 + 0.5f * dcp,
