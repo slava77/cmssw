@@ -984,6 +984,10 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
   struct WorkPieces {
     uint32_t *data;
     uint32_t capacity;
+    // stage b, a GPU: per entry its item's window (kWindowWords words: the phi bins, up to 3 q-bin ranges, their number),
+    // written by the item and read by the piece instead of repeating the item's FP64 window computation; nullptr: none
+    uint32_t *window = nullptr;
+    static constexpr uint32_t kWindowWords = 5;
     ALPAKA_FN_HOST_ACC uint32_t &item(uint32_t i) const { return data[1 + 2 * i]; }
     ALPAKA_FN_HOST_ACC uint32_t &piece(uint32_t i) const { return data[2 + 2 * i]; }
   };
@@ -1098,7 +1102,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     // the window onto the piece list. A CPU backend scans the whole window.
     // A GPU, with gather: the item appends the window's doublets that pass doubletCuts() to the block's list (when it is
     // full: tests them itself); with onlyKb >= 0: only the test of the gathered doublet (w, hit onlyKb of B), its
-    // candidate returned in outC / outNq (nq < 0: none) for the block's push.
+    // candidate returned in outC / outNq (nq < 0: none) for the block's push. A piece with pieceWindow != nullptr: the
+    // window its item computed (WorkPieces::window).
     template <typename TAcc>
     ALPAKA_FN_ACC ALPAKA_FN_INLINE static void workItem(const TAcc &acc,
                                                         const ChainFinderInputs &finder,
@@ -1113,7 +1118,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                                                         const StageBGather *gather = nullptr,
                                                         int onlyKb = -1,
                                                         Candidate *outC = nullptr,
-                                                        int *outNq = nullptr) {
+                                                        int *outNq = nullptr,
+                                                        const uint32_t *pieceWindow = nullptr) {
       const MkSeederChainParameters &chainParameters = finder.chain;
       {
         // the start pair of this work item: the last with a0 <= w
@@ -1340,66 +1346,75 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
           testHitB(uint32_t(onlyKb), nullptr);
           return;
         }
-        // the window on B
-        auto b_window = [&](double ra, double rb) {
-          const double Rmin = chainParameters.startPtMin / kNominalPtPerRadiusD;
-          return (rb - ra) / (2 * Rmin) + chainParameters.startD0Max * (1 / ra - 1 / rb);
-        };
-        const double rbmax = Bg.isDisc() ? B.qHi() : B.qbarHi();
-        const double w_ab = b_window(ra_d, rbmax) + chainParameters.doubletMargin;
-        double bq_lo, bq_hi;
-        if (!Bg.isDisc()) {
-          double zz[4];
-          int nz = 0;
-          const double rbs[2] = {B.qbarLo(), B.qbarHi()}, z0s[2] = {zlo_d, zhi_d};
-          for (int i = 0; i < 2; ++i)
-            for (int j = 0; j < 2; ++j)
-              zz[nz++] = za_d + (za_d - z0s[j]) * (rbs[i] - ra_d) / ra_d;
-          bq_lo = std::min(std::min(zz[0], zz[1]), std::min(zz[2], zz[3]));
-          bq_hi = std::max(std::max(zz[0], zz[1]), std::max(zz[2], zz[3]));
-        } else {
-          const double s = (B.qbarLo() + B.qbarHi()) > 0 ? 1 : -1;
-          const double za = s * za_d, zb0 = std::min(s * B.qbarLo(), s * B.qbarHi()),
-                       zb1 = std::max(s * B.qbarLo(), s * B.qbarHi());
-          const double z0min = std::min(s * zlo_d, s * zhi_d), z0max = std::max(s * zlo_d, s * zhi_d);
-          if (za - z0min <= 0)
-            return;
-          bq_lo = ra_d + ra_d * (zb0 - za) / (za - z0min);
-          bq_hi = za - z0max > 0 ? ra_d + ra_d * (zb1 - za) / (za - z0max) : B.qHi();
-        }
-        if (bq_hi < B.qLo() || bq_lo > B.qHi())
-          return;
-        BinRange fp = phiBinRangeAroundDouble(acc, Bg, pa_d, w_ab), fq = qBinRangePaddedDouble(acc, Bg, bq_lo, bq_hi);
-        // the q range the start pair's cot range allows on B
-        const float ulo = startPair.cotMin(), uhi = startPair.cotMax();
-        const bool cot_q = Bg.isDisc() ? (ulo > 0 || uhi < 0) : (ulo > -1e29f && uhi < 1e29f);
-        if (cot_q) {
-          float qlo, qhi;
-          if (!Bg.isDisc()) {
-            const float d0 = B.qbarLo() - raf, d1 = B.qbarHi() - raf;
-            const float e0 = ulo * d0, e1 = ulo * d1, e2 = uhi * d0, e3 = uhi * d1;
-            qlo = zaf + std::min(std::min(e0, e1), std::min(e2, e3));
-            qhi = zaf + std::max(std::max(e0, e1), std::max(e2, e3));
-          } else {
-            const float i0 = 1.0f / ulo, i1 = 1.0f / uhi, d0 = B.qbarLo() - zaf, d1 = B.qbarHi() - zaf;
-            const float e0 = i0 * d0, e1 = i0 * d1, e2 = i1 * d0, e3 = i1 * d1;
-            qlo = raf + std::min(std::min(e0, e1), std::min(e2, e3));
-            qhi = raf + std::max(std::max(e0, e1), std::max(e2, e3));
-          }
-          const BinRange nq = qBinRangePaddedDouble(acc, Bg, qlo - 0.01f, qhi + 0.01f);
-          fq.first = std::max(fq.first, nq.first), fq.last = std::min(fq.last, nq.last);
-          if (fq.first >= fq.last)
-            return;
-          if (Bg.isDisc() && qhi + 0.01f < B.qHi())
-            fp = phiBinRangeAroundDouble(acc, Bg, pa_d, b_window(ra_d, qhi + 0.01f) + chainParameters.doubletMargin);
-        }
-        // the q bins of B to scan: fq; with zv_outer_cotmin (zOuterCot) only the bins that can hold a doublet with z0 in
-        // the narrow zv range or one with |cot| >= zcot (testHitB rejects the other doublets with z0 outside the narrow
-        // range): up to 3 ranges in q order, so the same hits in the same order as the scan of fq
-        BinRange qrs[3] = {fq, {0, 0}, {0, 0}};
+        // the window on B: fp, qrs[0 .. nqr - 1] (a piece: its item's)
+        BinRange fp{0, 0}, qrs[3] = {{0, 0}, {0, 0}, {0, 0}};
         int nqr = 1;
-        if (zOuterCot)
-          nqr = steepOrNarrowBins(acc, finder, B, Bg, fq, raf, zaf, zcot, qrs);
+        auto pack = [](BinRange r) { return (r.first & 0xffffu) | (r.last << 16); };
+        auto unpack = [](uint32_t v) { return BinRange{v & 0xffffu, v >> 16}; };
+        if (pieceWindow) {
+          fp = unpack(pieceWindow[0]), qrs[0] = unpack(pieceWindow[1]), qrs[1] = unpack(pieceWindow[2]);
+          qrs[2] = unpack(pieceWindow[3]), nqr = int(pieceWindow[4]);
+        } else {
+          auto b_window = [&](double ra, double rb) {
+            const double Rmin = chainParameters.startPtMin / kNominalPtPerRadiusD;
+            return (rb - ra) / (2 * Rmin) + chainParameters.startD0Max * (1 / ra - 1 / rb);
+          };
+          const double rbmax = Bg.isDisc() ? B.qHi() : B.qbarHi();
+          const double w_ab = b_window(ra_d, rbmax) + chainParameters.doubletMargin;
+          double bq_lo, bq_hi;
+          if (!Bg.isDisc()) {
+            double zz[4];
+            int nz = 0;
+            const double rbs[2] = {B.qbarLo(), B.qbarHi()}, z0s[2] = {zlo_d, zhi_d};
+            for (int i = 0; i < 2; ++i)
+              for (int j = 0; j < 2; ++j)
+                zz[nz++] = za_d + (za_d - z0s[j]) * (rbs[i] - ra_d) / ra_d;
+            bq_lo = std::min(std::min(zz[0], zz[1]), std::min(zz[2], zz[3]));
+            bq_hi = std::max(std::max(zz[0], zz[1]), std::max(zz[2], zz[3]));
+          } else {
+            const double s = (B.qbarLo() + B.qbarHi()) > 0 ? 1 : -1;
+            const double za = s * za_d, zb0 = std::min(s * B.qbarLo(), s * B.qbarHi()),
+                         zb1 = std::max(s * B.qbarLo(), s * B.qbarHi());
+            const double z0min = std::min(s * zlo_d, s * zhi_d), z0max = std::max(s * zlo_d, s * zhi_d);
+            if (za - z0min <= 0)
+              return;
+            bq_lo = ra_d + ra_d * (zb0 - za) / (za - z0min);
+            bq_hi = za - z0max > 0 ? ra_d + ra_d * (zb1 - za) / (za - z0max) : B.qHi();
+          }
+          if (bq_hi < B.qLo() || bq_lo > B.qHi())
+            return;
+          fp = phiBinRangeAroundDouble(acc, Bg, pa_d, w_ab);
+          BinRange fq = qBinRangePaddedDouble(acc, Bg, bq_lo, bq_hi);
+          // the q range the start pair's cot range allows on B
+          const float ulo = startPair.cotMin(), uhi = startPair.cotMax();
+          const bool cot_q = Bg.isDisc() ? (ulo > 0 || uhi < 0) : (ulo > -1e29f && uhi < 1e29f);
+          if (cot_q) {
+            float qlo, qhi;
+            if (!Bg.isDisc()) {
+              const float d0 = B.qbarLo() - raf, d1 = B.qbarHi() - raf;
+              const float e0 = ulo * d0, e1 = ulo * d1, e2 = uhi * d0, e3 = uhi * d1;
+              qlo = zaf + std::min(std::min(e0, e1), std::min(e2, e3));
+              qhi = zaf + std::max(std::max(e0, e1), std::max(e2, e3));
+            } else {
+              const float i0 = 1.0f / ulo, i1 = 1.0f / uhi, d0 = B.qbarLo() - zaf, d1 = B.qbarHi() - zaf;
+              const float e0 = i0 * d0, e1 = i0 * d1, e2 = i1 * d0, e3 = i1 * d1;
+              qlo = raf + std::min(std::min(e0, e1), std::min(e2, e3));
+              qhi = raf + std::max(std::max(e0, e1), std::max(e2, e3));
+            }
+            const BinRange nq = qBinRangePaddedDouble(acc, Bg, qlo - 0.01f, qhi + 0.01f);
+            fq.first = std::max(fq.first, nq.first), fq.last = std::min(fq.last, nq.last);
+            if (fq.first >= fq.last)
+              return;
+            if (Bg.isDisc() && qhi + 0.01f < B.qHi())
+              fp = phiBinRangeAroundDouble(acc, Bg, pa_d, b_window(ra_d, qhi + 0.01f) + chainParameters.doubletMargin);
+          }
+          // the q bins of B to scan: fq; with zv_outer_cotmin (zOuterCot) only the bins that can hold a doublet with z0 in
+          // the narrow zv range or one with |cot| >= zcot (testHitB rejects the other doublets with z0 outside the narrow
+          // range): up to 3 ranges in q order, so the same hits in the same order as the scan of fq
+          qrs[0] = fq;
+          if (zOuterCot)
+            nqr = steepOrNarrowBins(acc, finder, B, Bg, fq, raf, zaf, zcot, qrs);
+        }
         if constexpr (kCpuAcc<TAcc>) {
           cpu::ScanStart scan(
               finder, B, raf, paf, zaf, inva, chainParameters, startPair.cotMin(), startPair.cotMax(), zOuter, g_lid);
@@ -1470,6 +1485,11 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
             for (uint32_t i = 0; i < k; ++i) {
               if (i0 + i < pieces->capacity) {
                 pieces->item(i0 + i) = w, pieces->piece(i0 + i) = i;
+                if (pieces->window) {
+                  uint32_t *pw = pieces->window + WorkPieces::kWindowWords * (i0 + i);
+                  pw[0] = pack(fp), pw[1] = pack(qrs[0]), pw[2] = pack(qrs[1]), pw[3] = pack(qrs[2]),
+                  pw[4] = uint32_t(nqr);
+                }
               } else {
                 scanHits(kItemHits + i * kPieceHits, kItemHits + (i + 1) * kPieceHits, 1u);
               }
@@ -1500,8 +1520,21 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
         const uint32_t lane = t % kWarp;
         for (uint32_t i = t / kWarp; i < n; i += nt / kWarp) {
           const uint32_t lo = KernelFindStartDoublets::kItemHits + pieces.piece(i) * kPieceHits;
-          KernelFindStartDoublets::workItem(
-              acc, finder, candidateQueues, router, false, pieces.item(i), lo + lane, lo + kPieceHits, kWarp, nullptr);
+          KernelFindStartDoublets::workItem(acc,
+                                            finder,
+                                            candidateQueues,
+                                            router,
+                                            false,
+                                            pieces.item(i),
+                                            lo + lane,
+                                            lo + kPieceHits,
+                                            kWarp,
+                                            nullptr,
+                                            nullptr,
+                                            -1,
+                                            nullptr,
+                                            nullptr,
+                                            pieces.window ? pieces.window + WorkPieces::kWindowWords * i : nullptr);
         }
       }
     }
