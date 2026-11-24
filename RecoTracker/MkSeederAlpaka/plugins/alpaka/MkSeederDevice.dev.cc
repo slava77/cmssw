@@ -70,8 +70,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
               queue, make_workdiv<Acc1D>(1024, kThreads), KernelScanQuadWindows{}, view, queues, p, quadPieces);
           alpaka::exec<Acc1D>(
               queue, wq, KernelExtendToQuads{}, view, queues, p, quadPieces, KernelExtendToQuads::kPairs);
+          // (the forwarding, a light kernel striding over the triplets: 128 blocks were faster than 1024 or 256)
           alpaka::exec<Acc1D>(
-              queue, make_workdiv<Acc1D>(1024, kThreads), KernelForwardQuadCandidates{}, view, queues, p, quadPieces);
+              queue, make_workdiv<Acc1D>(128, kThreads), KernelForwardQuadCandidates{}, view, queues, p, quadPieces);
         }
         alpaka::exec<Acc1D>(queue, make_workdiv<Acc1D>(4, kThreads), KernelReleaseConsumedChunks{}, view, queues, p);
       }
