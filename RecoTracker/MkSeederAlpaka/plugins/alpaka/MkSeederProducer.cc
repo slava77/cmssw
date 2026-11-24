@@ -50,6 +50,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
         for (int c = 0; c < 6; ++c)
           hits.covariance(i)(c) = 0.f;
         hits.mergedTag(i) = 0;
+        hits.rzpi(i) = ::mkseeder::MkSeederHitRZPI{0.f, 0.f, 0.f, 0.f};
       }
     }
   }  // namespace

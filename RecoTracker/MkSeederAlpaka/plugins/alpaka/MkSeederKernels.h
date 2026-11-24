@@ -1158,14 +1158,14 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
         // the doublet cuts of hit kb of B (its dr, dp, cot)
         auto doubletCuts = [&](uint32_t kb, float &dr, float &dp, float &cot) {
           const uint32_t ib = B.firstHit() + kb;
-          dr = finder.hits.r(ib) - raf;
-          const float dz = finder.hits.z(ib) - zaf;
-          dp = finder.hits.phi(ib) - paf;
+          const ::mkseeder::MkSeederHitRZPI hb = finder.hits.rzpi(ib);  // one 16-byte load
+          dr = hb.r - raf;
+          const float dz = hb.z - zaf;
+          dp = hb.phi - paf;
           dp = dp > kPi ? dp - kTwoPi : dp;
           dp = dp < -kPi ? dp + kTwoPi : dp;
           const float wd = dr * chainParameters.doubletInverseTwoRadius +
-                           chainParameters.doubletD0Max * (inva - finder.hits.invR(ib)) +
-                           chainParameters.doubletPhiMargin;
+                           chainParameters.doubletD0Max * (inva - hb.invR) + chainParameters.doubletPhiMargin;
           const float num = zaf * dr - raf * dz;
           const int cut = (dr > 0.1f) & (alpaka::math::abs(acc, dp) <= wd) & (num >= zvLow * dr) & (num <= zvHigh * dr);
           const int sd = !((dz * side < 0) | ((dz == 0) & (side < 0)));
@@ -1785,15 +1785,15 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                           [&](uint32_t b, uint32_t e) {
                             for (uint32_t i = b; i < e; ++i) {
                               const uint32_t ih = targetLayer.firstHit() + i;
-                              const float hu = disc ? finder.hits.z(ih) : finder.hits.r(ih),
-                                          hq = disc ? finder.hits.r(ih) : finder.hits.z(ih);
+                              // r, z, phi, 1 / r in one 16-byte load
+                              const ::mkseeder::MkSeederHitRZPI hh = finder.hits.rzpi(ih);
+                              const float hu = disc ? hh.z : hh.r, hq = disc ? hh.r : hh.z;
                               const float t = (hu - ua) * idu;
                               const float dq = hq - (qa + dqab * t);
                               if (!(t > 1) || !(alpaka::math::abs(acc, dq) <= qcw))
                                 continue;
-                              const float dph = wrapPhiFloor(acc, wrapPhiFloor(acc, finder.hits.phi(ih) - pa) - dp * t);
-                              const float wph =
-                                  d0c * alpaka::math::abs(acc, finder.hits.invR(ih) - (iA + dib * t)) + pcw;
+                              const float dph = wrapPhiFloor(acc, wrapPhiFloor(acc, hh.phi - pa) - dp * t);
+                              const float wph = d0c * alpaka::math::abs(acc, hh.invR - (iA + dib * t)) + pcw;
                               if (!(alpaka::math::abs(acc, dph) <= wph))
                                 continue;
                               float sc = 0;
