@@ -128,13 +128,15 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     }
   }
 
-  // the crossing class (states) of a line with the end points x1, x2 for a chain position
-  ALPAKA_FN_HOST_ACC inline int crossingClass(const ChainPosition &e, float x1, float x2) {
+  // the crossing class (states) of a line with the end points x1, x2 for a chain position (TPos: a ChainPosition or a
+  // PackedChainPosition)
+  template <typename TPos>
+  ALPAKA_FN_HOST_ACC inline int crossingClass(const TPos &e, float x1, float x2) {
     const float xl = std::min(x1, x2), xh = std::max(x1, x2);
     return ((xh > e.outerLow()) & (xl < e.outerHigh())) + ((xl > e.innerLow()) & (xh < e.innerHigh()));
   }
-  template <typename TAcc>
-  ALPAKA_FN_ACC inline int state(const TAcc &acc, const ChainPosition &e, float z0, float c) {
+  template <typename TAcc, typename TPos>
+  ALPAKA_FN_ACC inline int state(const TAcc &acc, const TPos &e, float z0, float c) {
     if (!e.isDisc())
       return crossingClass(e, z0 + c * e.positionLow(), z0 + c * e.positionHigh());
     const float cs = alpaka::math::abs(acc, c) >= 1e-9f ? c : 1.0f,
@@ -183,12 +185,13 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
 
   // nextCrossedPosition(): the next crossed position after p (a non-pixel one only with allow), and its state; with ot_max_pix,
   // the outer-tracker layers beyond OT1-P only for a line that definitely crosses at most ot_max_pix pixel layers
-  template <typename TAcc>
-  ALPAKA_FN_ACC inline int nextCrossedPosition(
-      const TAcc &acc, const ChainFinderInputs &finder, int p, float z0, float c, int allow, int &st) {
+  // (get: the chain positions' accessor, q -> a ChainPosition or a PackedChainPosition)
+  template <typename TAcc, typename TGet>
+  ALPAKA_FN_ACC inline int nextCrossedPositionG(
+      const TAcc &acc, const ChainFinderInputs &finder, const TGet &get, int p, float z0, float c, int allow, int &st) {
     int xok = -1;
     for (int q = p + 1; q < finder.chain.nPositions; ++q) {
-      const ChainPosition e = finder.chainPositions[q];
+      const auto &e = get(q);
       if (!e.envelopeValid())
         continue;
       const int s = state(acc, e, z0, c);
@@ -197,7 +200,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
           if (xok < 0) {
             int np = 0;
             for (int r = 0; r < finder.chain.nPositions; ++r) {
-              const ChainPosition er = finder.chainPositions[r];
+              const auto &er = get(r);
               np += er.envelopeValid() && er.isPixel() && state(acc, er, z0, c) == 2;
             }
             xok = np <= finder.chain.maxPixelLayersForExtraOuterTracker;
@@ -211,6 +214,77 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     }
     st = 0;
     return -1;
+  }
+
+  template <typename TAcc>
+  ALPAKA_FN_ACC inline int nextCrossedPosition(
+      const TAcc &acc, const ChainFinderInputs &finder, int p, float z0, float c, int allow, int &st) {
+    return nextCrossedPositionG(
+        acc, finder, [&](int q) { return finder.chainPositions[q]; }, p, z0, c, allow, st);
+  }
+
+  // A GPU block's packed copy of the chain positions in shared memory, for the routing (state(), nextCrossedPosition():
+  // otherwise ~10 dependent loads of SoA columns per position); the same values and arithmetic
+  struct PackedChainPosition {
+    float position_, positionLow_, positionHigh_, innerLow_, innerHigh_, outerLow_, outerHigh_;
+    uint32_t flags_;  // 1 envelopeValid, 2 isDisc, 4 isPixel, 8 isExtraOuterTracker
+    ALPAKA_FN_HOST_ACC bool envelopeValid() const { return flags_ & 1u; }
+    ALPAKA_FN_HOST_ACC bool isDisc() const { return flags_ & 2u; }
+    ALPAKA_FN_HOST_ACC bool isPixel() const { return flags_ & 4u; }
+    ALPAKA_FN_HOST_ACC bool isExtraOuterTracker() const { return flags_ & 8u; }
+    ALPAKA_FN_HOST_ACC float position() const { return position_; }
+    ALPAKA_FN_HOST_ACC float positionLow() const { return positionLow_; }
+    ALPAKA_FN_HOST_ACC float positionHigh() const { return positionHigh_; }
+    ALPAKA_FN_HOST_ACC float innerLow() const { return innerLow_; }
+    ALPAKA_FN_HOST_ACC float innerHigh() const { return innerHigh_; }
+    ALPAKA_FN_HOST_ACC float outerLow() const { return outerLow_; }
+    ALPAKA_FN_HOST_ACC float outerHigh() const { return outerHigh_; }
+  };
+  constexpr int kMaxSharedChainPositions = 32;
+  // all threads of the block call it (it syncs them); nullptr: more positions than the table holds (then the SoA)
+  template <typename TAcc>
+  ALPAKA_FN_ACC inline const PackedChainPosition *blockChainPositions(const TAcc &acc, const ChainFinderInputs &finder) {
+    auto &s = alpaka::declareSharedVar<PackedChainPosition[kMaxSharedChainPositions], __COUNTER__>(acc);
+    const int n = finder.chain.nPositions;
+    if (n > kMaxSharedChainPositions)
+      return nullptr;
+    for (uint32_t q : cms::alpakatools::independent_group_elements(acc, uint32_t(n))) {
+      const ChainPosition e = finder.chainPositions[q];
+      s[q] = {e.position(),
+              e.positionLow(),
+              e.positionHigh(),
+              e.innerLow(),
+              e.innerHigh(),
+              e.outerLow(),
+              e.outerHigh(),
+              uint32_t(e.envelopeValid()) | (uint32_t(e.isDisc()) << 1) | (uint32_t(e.isPixel()) << 2) |
+                  (uint32_t(e.isExtraOuterTracker()) << 3)};
+    }
+    alpaka::syncBlockThreads(acc);
+    return s;
+  }
+  // nextCrossedPosition() through the packed table (tab != nullptr) or the SoA
+  template <typename TAcc>
+  ALPAKA_FN_ACC inline int nextCrossedPositionT(const TAcc &acc,
+                                                const ChainFinderInputs &finder,
+                                                const PackedChainPosition *tab,
+                                                int p,
+                                                float z0,
+                                                float c,
+                                                int allow,
+                                                int &st) {
+    if (tab)
+      return nextCrossedPositionG(
+          acc, finder, [tab](int q) -> const PackedChainPosition & { return tab[q]; }, p, z0, c, allow, st);
+    return nextCrossedPosition(acc, finder, p, z0, c, allow, st);
+  }
+  // state() of chain position q through the table or the SoA
+  template <typename TAcc>
+  ALPAKA_FN_ACC inline int stateT(
+      const TAcc &acc, const ChainFinderInputs &finder, const PackedChainPosition *tab, int q, float z0, float c) {
+    if (tab)
+      return state(acc, tab[q], z0, c);
+    return state(acc, finder.chainPositions[q], z0, c);
   }
 
   // the d0 of stage c's windows at chain position p (an outer-tracker position: d0_max_ot)
@@ -971,6 +1045,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                                   WorkPieces pieces) const {
       cpu::RouterOf<TAcc> router;  // nextCrossedPosition() on the CPU backends (MkSeederKernelsCpu.h)
       router.init(finder);
+      if constexpr (kGpuAcc<TAcc>)
+        router.tab = blockChainPositions(acc, finder);  // a GPU: the routing from shared memory
       // the serial backend: the doublets' lines and crossed positions into the pool (CandidateLine)
       bool ml = false;
       if constexpr (kSerialAcc<TAcc>)
@@ -1212,11 +1288,11 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
             int holes = 0, bt = 0;
             for (int h = 0; h < startPair.nHoles(); ++h) {
               const auto H = finder.chainHoles[startPair.firstHole() + h];
-              const int d = state(acc, finder.chainPositions[H.position()], z0, cot) == 2;
+              const int d = router.stateAt(acc, finder, H.position(), z0, cot) == 2;
               holes += d, bt |= d & H.isBetweenStartHits();
             }
-            const int sa = state(acc, finder.chainPositions[startPair.positionA()], z0, cot),
-                      sb = state(acc, finder.chainPositions[startPair.positionB()], z0, cot);
+            const int sa = router.stateAt(acc, finder, startPair.positionA(), z0, cot),
+                      sb = router.stateAt(acc, finder, startPair.positionB(), z0, cot);
             int gv = 1;
             if (startPair.gapAllowed() && chainParameters.useGapMap && g_lid < 0) {
               const float za = zaf, zb = finder.hits.z(ib);
@@ -1235,7 +1311,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                 const int lid = finder.chainPositions[H.position()].layerId();
                 if (!H.isBetweenStartHits() || lid < 0 || lid > 3 || !finder.gapMapLayers[lid].valid())
                   continue;
-                if (state(acc, finder.chainPositions[H.position()], z0, cot) != 2)
+                if (router.stateAt(acc, finder, H.position(), z0, cot) != 2)
                   continue;
                 const float rm = finder.gapMapLayers[lid].rMid(), rb = finder.hits.r(ib);
                 const float pm = paf + wrapPhiOnce(finder.hits.phi(ib) - paf) * (rm - raf) / (rb - raf);
@@ -1347,6 +1423,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                                   WorkPieces pieces) const {
       if constexpr (kGpuAcc<TAcc>) {
         cpu::RouterOf<TAcc> router;
+        router.tab = blockChainPositions(acc, finder);
         // a GPU other than CUDA: a piece per thread
         constexpr uint32_t kWarp = kCudaAcc<TAcc> ? 32 : 1, kPieceHits = KernelFindStartDoublets::kPieceHits;
         const uint32_t n = std::min(pieces.data[0], pieces.capacity);
@@ -1559,6 +1636,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
       // (every thread of a block runs the same rounds), a block takes its next round of items from a grid-wide counter
       // (the blocks beyond the ones that fit on the device at once do not run their own share after them)
       const auto stage = WarpPushStage<kStage, 4>::make(acc);
+      const PackedChainPosition *const ptab = blockChainPositions(acc, finder);  // the routing from shared memory
       // a triplet t3: its a-c line, its next crossed position from p (-1: none) and its state there
       auto route = [&](Candidate &t3) {
         const uint32_t ia =
@@ -1567,8 +1645,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
         const float za = finder.hits.z(ia), ra = finder.hits.r(ia), zc = finder.hits.z(ih), rc = finder.hits.r(ih);
         const float cot = (zc - za) / (rc - ra), z0 = za - cot * ra;
         int st;
-        const int nq =
-            nextCrossedPosition(acc, finder, p, z0, cot, t3.holes <= chainParameters.maxHolesForOuterTracker, st);
+        const int nq = nextCrossedPositionT(
+            acc, finder, ptab, p, z0, cot, t3.holes <= chainParameters.maxHolesForOuterTracker, st);
         if (nq < 0 || finder.chainPositions[nq].binnedLayerId() < 0)
           return -1;
         t3.stage = st;
@@ -1812,6 +1890,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
       const int n = chainParameters.nPositions;
       const uint32_t nc = std::min(candidateQueues.queues.count(q2(finder, p)),
                                    candidateQueues.maxChunksPerQueue * Queues::kCandidateChunkSize);
+      const PackedChainPosition *ptab = nullptr;
+      if constexpr (kGpuAcc<TAcc>)
+        ptab = blockChainPositions(acc, finder);  // the routing from shared memory
       // stage c's item counter for its next launch (KernelExtendToTriplets has finished)
       if (cms::alpakatools::once_per_grid(acc))
         candidateQueues.counters->stageCItems = 0;
@@ -1832,7 +1913,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
               float cz0, ccot;
               line(acc, finder, c, cz0, ccot);
               int st;
-              nq = nextCrossedPosition(acc, finder, p, cz0, ccot, chainParameters.allowAnyOuterTracker, st);
+              nq = nextCrossedPositionT(acc, finder, ptab, p, cz0, ccot, chainParameters.allowAnyOuterTracker, st);
               if (nq < 0 || finder.chainPositions[nq].binnedLayerId() < 0 || skipOuterTrackerMiss(finder, found, nq) ||
                   skipMissOutsideGap(finder, c, p, cz0, ccot))
                 nq = -1;
@@ -1942,6 +2023,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
       const Queues &qs = blockCopyOfArgument(acc, candidateQueues);
       cpu::RouterOf<TAcc> router;
       router.init(finder);
+      if constexpr (kGpuAcc<TAcc>)
+        router.tab = blockChainPositions(acc, finder);  // a GPU: the routing from shared memory
       // the serial backend: the candidates' lines and crossed positions from the pool (CandidateLine)
       bool ml = false;
       if constexpr (kSerialAcc<TAcc>)
@@ -2538,6 +2621,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
         const TAcc &acc, ChainFinderInputs finder, Queues candidateQueues, int p, WorkPieces pairs) const {
       if constexpr (kGpuAcc<TAcc>) {
         const MkSeederChainParameters &chainParameters = finder.chain;
+        const PackedChainPosition *const ptab = blockChainPositions(acc, finder);  // the routing from shared memory
         const uint32_t nc = std::min(candidateQueues.queues.count(q3(finder, p)),
                                      candidateQueues.maxChunksPerQueue * Queues::kCandidateChunkSize);
         const uint32_t t = alpaka::getIdx<alpaka::Block, alpaka::Threads>(acc)[0u];
@@ -2570,7 +2654,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
               if (h <= chainParameters.maxHoles) {
                 int st;
                 const int allow = h <= chainParameters.maxHolesForOuterTracker;
-                nq = nextCrossedPosition(acc, finder, p, cz0, ccot, allow, st);
+                nq = nextCrossedPositionT(acc, finder, ptab, p, cz0, ccot, allow, st);
                 if (nq < 0 || finder.chainPositions[nq].binnedLayerId() < 0) {
                   nq = -1;
                   tripletSeed();

@@ -113,6 +113,11 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
         crs = def = 0;
       }
 #endif
+      template <typename TAcc>
+      ALPAKA_FN_ACC inline int stateAt(
+          const TAcc &acc, const ChainFinderInputs &finder, int q, float z0, float c) const {
+        return state(acc, finder.chainPositions[q], z0, c);
+      }
       // use: the state of position q alone, by the operations of states8 (the same bit as sweep()'s)
       template <typename TAcc>
       ALPAKA_FN_ACC inline int state1(const TAcc &acc, int q, float z0, float c) const {
@@ -206,8 +211,10 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
         return scalar();
       }
     };  // struct Router
+    // a GPU: the routing through the block's packed chain positions (tab, blockChainPositions(); nullptr: the SoA)
     struct NoRouter {
       static constexpr bool use32 = false;
+      const PackedChainPosition *tab = nullptr;
       ALPAKA_FN_HOST_ACC void init(const ChainFinderInputs &) {}
       template <typename TAcc>
       ALPAKA_FN_ACC void sweep(const TAcc &, float, float, uint32_t &, uint32_t &) const {}
@@ -217,9 +224,21 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
       }
       ALPAKA_FN_HOST_ACC int nextCrossedPositionFromMasks(int, const CandidateLine &, int, int &) const { return -1; }
       template <typename TAcc, typename F>
-      ALPAKA_FN_ACC int nextCrossedPosition(
-          const TAcc &acc, const ChainFinderInputs &, int, float, float, int, int &, F &&scalar) const {
+      ALPAKA_FN_ACC int nextCrossedPosition(const TAcc &acc,
+                                            const ChainFinderInputs &finder,
+                                            int p,
+                                            float z0,
+                                            float c,
+                                            int allow,
+                                            int &st,
+                                            F &&scalar) const {
+        if (tab)
+          return nextCrossedPositionT(acc, finder, tab, p, z0, c, allow, st);
         return scalar();
+      }
+      template <typename TAcc>
+      ALPAKA_FN_ACC int stateAt(const TAcc &acc, const ChainFinderInputs &finder, int q, float z0, float c) const {
+        return stateT(acc, finder, tab, q, z0, c);
       }
     };
     template <typename TAcc>
