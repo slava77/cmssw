@@ -339,8 +339,12 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
       const float pt = std::max(0.5f, Hx.pt(acc)), sphi = 0.0005f + 3.2e-3f / pt, sz = 0.075f + 0.0316f / pt;
       const float p0 = libm::atan2(acc, y0, x0), dpp = wrapPhiRound(acc, libm::atan2(acc, y1, x1) - p0);
       const float esig = P.extensionSigma;
-      const float wx = P.extensionWindowX[0] + P.extensionWindowX[1] / pt,
-                  wy = P.extensionWindowY[0] + P.extensionWindowY[1] / pt;
+      // ext_hpt_pt: the high-pT windows' a-terms
+      const bool hpt = P.extensionHighPtThreshold > 0 && pt >= P.extensionHighPtThreshold;
+      const float wx = (hpt && P.extensionWindowXHighPt > 0 ? P.extensionWindowXHighPt : P.extensionWindowX[0]) +
+                       P.extensionWindowX[1] / pt,
+                  wy = (hpt && P.extensionWindowYHighPt > 0 ? P.extensionWindowYHighPt : P.extensionWindowY[0]) +
+                       P.extensionWindowY[1] / pt;
       const float pc = p0 + 0.5f * dpp,
                   w = 0.5f * alpaka::math::abs(acc, dpp) + (P.extensionLocal ? 1.5f * wx / li.rIn() : esig * sphi);
       const float thr = P.extensionLocal ? 1.f : esig * esig;
@@ -349,7 +353,10 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
       const float lo = wrapPhiRound(acc, pc - w), hi = wrapPhiRound(acc, pc + w);
       const EventLayer L = v.layers[l];
       const float ppad = layerPhiPad(acc, pv, l);
-      // this lane's best K, by score then orig index
+      // ext_amb: one hit per layer (K 1) at high pT: the best two, the layer left empty when they are ambiguous
+      const bool amb = K == 1 && hpt && P.extensionAmbiguity > 0;
+      const int KS = amb ? 2 : K;
+      // this lane's best KS, by score then orig index
       float lsc[kExtMaxBranch];
       int lkb[kExtMaxBranch];
       int ln = 0;
@@ -365,9 +372,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
         bool dup = false;
         for (int a = 0; a < ln; ++a)
           dup |= lkb[a] == (int)ih;
-        if (dup || (ln == K && !before(sc, (int)ih, lsc[K - 1], lkb[K - 1])))
+        if (dup || (ln == KS && !before(sc, (int)ih, lsc[KS - 1], lkb[KS - 1])))
           return;
-        int p = ln < K ? ln++ : K - 1;
+        int p = ln < KS ? ln++ : KS - 1;
         for (; p > 0 && before(sc, (int)ih, lsc[p - 1], lkb[p - 1]); --p)
           lsc[p] = lsc[p - 1], lkb[p] = lkb[p - 1];
         lsc[p] = sc, lkb[p] = (int)ih;
@@ -421,9 +428,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
               consume(ih, sc);
             }
           });
-      // K rounds: the best of all lanes' heads; the lane holding it moves on
+      // KS rounds: the best of all lanes' heads; the lane holding it moves on
       int ptr = 0;
-      for (int r = 0; r < K; ++r) {
+      for (int r = 0; r < KS; ++r) {
         float bb = ptr < ln ? lsc[ptr] : thr;
         int kk = ptr < ln ? lkb[ptr] : -1;
         reduce(bb, kk);
@@ -433,6 +440,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
         if (ptr < ln && lkb[ptr] == kk)
           ++ptr;
       }
+      if (amb && nc == 2)
+        nc = csc[1] - csc[0] < P.extensionAmbiguityDScore ? 0 : 1;
       return 1;
     };  // scan_layer
     // the extension of the path in sd (from its hits on): depth first over the candidates; sd ends as the best path
@@ -606,8 +615,12 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
       const float pt = std::max(0.5f, Hx.pt(acc)), sphi = 0.0005f + 3.2e-3f / pt, sz = 0.075f + 0.0316f / pt;
       const float p0 = libm::atan2(acc, y0, x0), dpp = wrapPhiRound(acc, libm::atan2(acc, y1, x1) - p0);
       const float esig = P.extensionSigma;
-      const float wx = P.extensionWindowX[0] + P.extensionWindowX[1] / pt,
-                  wy = P.extensionWindowY[0] + P.extensionWindowY[1] / pt;
+      // ext_hpt_pt: the high-pT windows' a-terms
+      const bool hpt = P.extensionHighPtThreshold > 0 && pt >= P.extensionHighPtThreshold;
+      const float wx = (hpt && P.extensionWindowXHighPt > 0 ? P.extensionWindowXHighPt : P.extensionWindowX[0]) +
+                       P.extensionWindowX[1] / pt,
+                  wy = (hpt && P.extensionWindowYHighPt > 0 ? P.extensionWindowYHighPt : P.extensionWindowY[0]) +
+                       P.extensionWindowY[1] / pt;
       const float pc = p0 + 0.5f * dpp,
                   w = 0.5f * alpaka::math::abs(acc, dpp) + (P.extensionLocal ? 1.5f * wx / li.rIn() : esig * sphi);
       float best = P.extensionLocal ? 1.f : esig * esig;
@@ -1238,13 +1251,16 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
       const SeedHitAccessor H{&v, &pv};
       const uint32_t nl = pv.nPixelLayersWithHits;
       for (uint32_t t : cms::alpakatools::uniform_elements(acc, n * nl)) {
-        const uint32_t i = t / nl, j = t % nl;
+        // layer-major items: consecutive threads take consecutive seeds on the same layer (seeds of similar direction
+        // cross the same layers: fewer divergent early returns than with a seed's layers on consecutive threads); the
+        // output row of (seed i, layer j) is i * nl + j
+        const uint32_t i = t % n, j = t / n;
         FillCandidate c;
         c.bestHit = -1, c.secondBestHit = -1;
         const FillPreparation &F = preps.prep(i);
         if (F.hasWork)
           findFillCandidates(acc, v, pv, H, F, pv.layers.pixelLayerWithHits(j), c);
-        cands.candidate(t) = c;
+        cands.candidate(i * nl + j) = c;
       }
     }
   };

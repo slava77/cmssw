@@ -18,6 +18,13 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     int nPatternTableEntries;  // entries of the pattern table
     int flagFailedTriplets;  // trip_dnn_ext and trip_dnn: a triplet that failed the triplet MLP (tripletFailedMlp) is flagged
     int dedup, dedupInner, nSharedHitWalk, tripCleanMin;
+    // dedup_mrg: 1 (any mergedTag bit) / 2 (isStrongMergedCandidate): the shared hits of two quads that are merged-cluster
+    // candidates count as one shared hit in total (0: off; needs mrg_tag)
+    int dedupMerged;
+    // dedup_hpt > 0: two quads whose pTs (Quad::pt) are both at or above dedup_hpt_pt need this many shared hits
+    // (instead of dedup) for the worse one to be dropped
+    int dedupHighPt;
+    float dedupHighPtThreshold;
     int outerTrackerQuadsVetoTriplets;  // 0 (min_pix_ot): the kept quads with >= 2 outer-tracker hits veto no triplet
     int tripletVetoBySingleQuad;        // trip_veto_quad: one kept quad must hold tripCleanMin of the triplet's hits
     float tripletVetoMaxQuadFakeScore;  // > 0: only kept quads with a lower fake score veto (trip_veto_fk)
@@ -58,9 +65,16 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     int firstEtaBin, nEtaBins;  // the no-share eta bins' range; the seeds outside it share one overflow bin (the last)
     int pass;                   // 1 or 2
     int mergedNoShare;          // a strong merged-cluster candidate hit is not a shared hit (mrg_share)
+    // above highPtThreshold: the shared-hit pairs' sigma^2 (dup_hpt_sig; 0: maxSigma2) and their minimum of shared
+    // hits that are not merged-cluster candidates (dup_hpt_shared; 0: none)
+    float highPtMaxSigma2;
+    int highPtShared;
     // the merge's OT hits (dup_merge_ot bits for this pass, 0: all; MkSeederConfig.h)
     int mergeOT;
     float mergeOTSigma2, mergeOTMaxScore, psCurvatureSigma, psCurvatureResolution;
+    // the pT cut of this pass's input (pass 1 pt_cut_fit, pass 2 pt_cut_final; 0: none): a seed whose forward state
+    // has pT + ptCutNSigma sigma(pT) <= ptCut is not a seed of the cleaning (dropped)
+    float ptCut, ptCutNSigma;
   };
   struct DupInputs {
     DupParameters parameters;
@@ -112,6 +126,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
   void computeSeedPerigees(Queue &queue, mkseeder::PcaInputs const &v);
   // the final seeds' states at their last pixel hit (seeds whose last hit is an outer-tracker hit; MkSeederPcaKernels.h)
   void computeSeedPixelStates(Queue &queue, mkseeder::PcaInputs const &v, mkseeder::SeedPixelStatesView out);
+  // sel_pt_lst: features.isDropped = 1 (not selected by the classifier) for the final seeds whose forward state has
+  // pT + nSigma sigma(pT) <= ptMin
+  void applySelectionPtCut(Queue &queue, mkseeder::PcaInputs const &v, float ptMin, float nSigma);
   // the final seeds' hits' cluster indices (the hits' clusterIndex of their hitRows): the first *count of cap seeds
   void setSeedClusterIndices(Queue &queue,
                              mkseeder::SeedHitsConstView seeds,
@@ -121,6 +138,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                              mkseeder::SeedClusterIndicesView out);
   // their other classifier features (MkSeederPcaKernels.h); the sharing's lists allocated here
   void computeClassifierFeatures(Queue &queue, mkseeder::ClassifierFeatureInputs v);
+  // clf_ext: their fit features (MkSeederFitFeatureKernels.h; after computeSeedPerigees)
+  void computeFitFeatures(Queue &queue, mkseeder::FitInputs const &fit, mkseeder::PcaInputs const &v);
 
   // per fitted seed (fitOk; the post step's states: all) of the first *count (nullptr: cap) its helix (device trig,
   // equal to the host libm's up to float rounding)
@@ -130,7 +149,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                           uint32_t cap,
                           const uint32_t *count,
                           mkseeder::SeedHelicesView helices,
-                          float bField);
+                          float bField,
+                          bool innerState);
 
 }  // namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder
 

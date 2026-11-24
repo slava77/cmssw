@@ -147,11 +147,15 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
   // else the one opposite to it (the propagators of seedTsosOnLastHit), within the propagator's largest turning angle
   // (1.6); the field's z component at the crossing within 50% of the start's (the propagator's curvature check); the
   // curvilinear covariance with AnalyticalCurvilinearJacobian. false: no crossing (the seed is dropped).
-  // oppositeOnly: only the crossing opposite to the momentum (an AnalyticalPropagator oppositeToMomentum)
+  // oppositeOnly: only the crossing opposite to the momentum (an AnalyticalPropagator oppositeToMomentum).
+  // midField: the crossing then solved again in the field at the chord's midpoint (start - first crossing), and the
+  // Jacobian in that field: over a long step (an outer-tracker hit to a pixel hit) the field at the start alone bends
+  // the helix by the field's change along the step, (dB/B) L^2 / (2 R) in position
   ALPAKA_FN_HOST_ACC inline bool propagateToPlane(const FreeTrajectoryState &in,
                                                   const float *m,
                                                   FreeTrajectoryState &out,
-                                                  bool oppositeOnly = false) {
+                                                  bool oppositeOnly = false,
+                                                  bool midField = false) {
     namespace navdev = ::mkfitdev::navdev;
     constexpr double kMaxTurn = 1.6;
     const float pt = mpca::perp(in.p);
@@ -161,16 +165,28 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
     const double sinTheta = pt / mpca::mag(in.p);
     const Vector3 pnt{m[0], m[1], m[2]}, nrm{m[3], m[4], m[5]};
     navdev::Crossing c;
+    bool alongUsed = false;
     for (const bool along : {true, false}) {
       if (along && oppositeOnly)
         continue;
       c = navdev::arbitraryPlaneCrossing(in.x, in.p, rho, along, pnt, nrm);
+      alongUsed = along;
       if (c.status == navdev::kXingOk && std::abs(rho * c.s * sinTheta) <= kMaxTurn)
         break;
       c.status = navdev::kXingNone;
     }
     if (c.status != navdev::kXingOk)
       return false;
+    Vector3 bStep = in.b;
+    if (midField) {
+      const Vector3 mid{0.5f * (in.x.x + c.x), 0.5f * (in.x.y + c.y), 0.5f * (in.x.z + c.z)};
+      Vector3 bMid;
+      field(mid, bMid);
+      const float rhoMid = -2.99792458e-3f * (float(in.charge) / pt) * bMid.z;
+      const navdev::Crossing cm = navdev::arbitraryPlaneCrossing(in.x, in.p, rhoMid, alongUsed, pnt, nrm);
+      if (cm.status == navdev::kXingOk && std::abs(rhoMid * cm.s * sinTheta) <= kMaxTurn)
+        c = cm, bStep = bMid;
+    }
     out.x = {c.x, c.y, c.z};
     out.p = {pt * c.dx, pt * c.dy, in.p.z};
     out.charge = in.charge;
@@ -178,7 +194,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
     if (std::abs(double(out.b.z) - double(in.b.z)) > 0.5 * std::abs(double(in.b.z)))
       return false;
     double J[5][5];
-    mpca::curvilinearJacobian(in.x, in.p, in.charge, out.x, out.p, c.s, in.b, J);
+    mpca::curvilinearJacobian(in.x, in.p, in.charge, out.x, out.p, c.s, bStep, J);
     mpca::similarity5(J, in.C, out.C);
     return true;
   }
@@ -332,7 +348,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
           stateFeatures(acc, atBeamline ? f1 : f0, v.beamSpot, v.features, i);
           v.features.isDropped(i) = 0, v.features.hasStateAtBeamline(i) = atBeamline;
         }
-        // the pixel track from the beam-line state (the forward one where the beam-line fit failed: the copy keeps it)
+        // the pixel track from the beam-line state (the forward one where the beam-line fit failed: the copy keeps it):
+        // beamlineAtFirstHit, the backward fit's state on the first hit's plane (TSCBL in the field there), else on
+        // the last hit's plane
         FreeTrajectoryState b0, b1;
         if (v.states.hasBeamlineState(i)) {
           const auto st = v.states[i];
@@ -341,6 +359,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
           for (int d = 0; d < 21; ++d)
             err[d] = st.beamlineCovariance()(d);
           chg = st.beamlineCharge();
+          if (v.beamlineAtFirstHit)
+            modulePlane(
+                v.modules, v.layerGeometry[ps.hitLayers()(0)].firstModule() + v.hits.detIdInLayer(ps.hitRows()(0)), m);
         }
         if (!seedFreeState(acc, par, err, chg, m, b0))
           continue;
@@ -359,6 +380,22 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
           for (int j = 0; j <= i; ++j)
             perigee.covariance()(sym(i, j)) = float(pc[i][j]);
         perigee.status() = ::mkseeder::kPerigeeValid;
+      }
+    }
+  };
+
+  // sel_pt_lst: the final seeds whose forward state has pT + nSigma sigma(pT) <= ptMin are not selected (isDropped; run
+  // after the classifier's features, so the other seeds' sharing features do not change)
+  class KernelSelectionPtCut {
+  public:
+    template <typename TAcc>
+    ALPAKA_FN_ACC void operator()(const TAcc &acc, PcaInputs v, float ptMin, float nSigma) const {
+      const uint32_t n = *v.count < v.cap ? *v.count : v.cap;
+      for (uint32_t i : cms::alpakatools::uniform_elements(acc, n)) {
+        const float pt = 1.f / alpaka::math::abs(acc, v.states.parameters(i)(3));
+        const float ptErr = pt * pt * alpaka::math::sqrt(acc, alpaka::math::max(acc, 0.f, v.states.covariance(i)(9)));
+        if (!(pt + nSigma * ptErr > ptMin))
+          v.features.isDropped(i) = 1;
       }
     }
   };
@@ -396,7 +433,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
         int chg;
         loadState(v.states, i, par, err, chg, chi2);
         FreeTrajectoryState f0, f1;
-        if (!seedFreeState(acc, par, err, chg, m, f0) || !propagateToPlane(f0, mPix, f1, true))
+        if (!seedFreeState(acc, par, err, chg, m, f0) || !propagateToPlane(f0, mPix, f1, true, v.pixelStateMidField))
           continue;
         float cpar[6], cerr[21];
         int cchg;
@@ -463,6 +500,46 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
     }
   };
 
+  // the other hits of hit h's layer (binned) within kNearDPhi in phi and kNearDQ in q (z on a barrel layer, r on a disc):
+  // the bins of the window, at most kNearMaxQBins q bins; kNone on a layer that is not binned
+  constexpr float kNearDPhi = 3e-3f, kNearDQ = 0.3f;
+  constexpr int kNearMaxQBins = 16;
+  template <typename TAcc>
+  ALPAKA_FN_ACC inline float nearHits(const TAcc &acc, const ClassifierFeatureInputs &v, int lay, uint32_t h) {
+    const auto lg = v.layerGeometry[lay];
+    if (!lg.isBinned() || lg.nQBins() <= 0)
+      return kNone;
+    const float phi = v.hits.phi(h), q = lg.isDisc() ? v.hits.r(h) : v.hits.z(h);
+    auto qBin = [&](float x) {
+      return x <= lg.qAxisMin()               ? 0
+             : x >= lg.qAxisLastBinHighEdge() ? lg.qLastBin()
+                                              : alpaka::math::min(acc, int((x - lg.qAxisMin()) * lg.qAxisScale()),
+                                                                  int(lg.qLastBin()));
+    };
+    constexpr int kMask = ::mkseeder::kNPhiBins - 1;
+    auto phiBin = [&](float x) { return int(alpaka::math::floor(acc, (x - lg.phiAxisMin()) * lg.phiAxisScale())); };
+    const int q0 = qBin(q - kNearDQ), q1 = alpaka::math::min(acc, qBin(q + kNearDQ), q0 + kNearMaxQBins - 1);
+    const int p0 = phiBin(phi - kNearDPhi), p1 = phiBin(phi + kNearDPhi);
+    const uint32_t first = v.layers.firstHit(lay), bin0 = v.layers.firstBinStart(lay);
+    int n = 0;
+    for (int qb = q0; qb <= q1; ++qb)
+      for (int pb = p0; pb <= p1 && pb <= p0 + 8; ++pb) {
+        const uint32_t b = bin0 + uint32_t(qb) * ::mkseeder::kNPhiBins + uint32_t(pb & kMask);
+        for (uint32_t r = first + v.binStarts.start(b), r1 = first + v.binStarts.start(b + 1); r < r1; ++r) {
+          if (r == h)
+            continue;
+          float dphi = v.hits.phi(r) - phi;
+          if (dphi > float(M_PI))
+            dphi -= 2.f * float(M_PI);
+          else if (dphi < -float(M_PI))
+            dphi += 2.f * float(M_PI);
+          const float dq = (lg.isDisc() ? v.hits.r(r) : v.hits.z(r)) - q;
+          n += alpaka::math::abs(acc, dphi) < kNearDPhi && alpaka::math::abs(acc, dq) < kNearDQ;
+        }
+      }
+    return n;
+  }
+
   class KernelComputeClassifierFeatures {
   public:
     template <typename TAcc>
@@ -473,8 +550,12 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
         auto O = v.features.inputs(i);
         for (int k = kNHits; k <= kMaxSharedHits; ++k)
           O(k) = kNone;
-        for (int k = kPSNOTP; k < kNFeatures; ++k)
+        for (int k = kPSNOTP; k < kNV3Features; ++k)
           O(k) = kNone;
+        // the fit features (filled after this kernel with clf_ext)
+        for (int k = kFwdPt; k <= kHitChi2MaxOT; ++k)
+          O(k) = kNone;
+        O(kNSharingSeedsFirstTwo) = O(kNNearHitsFirst) = O(kNNearHitsSecond) = kNone;
         v.features.nMergedCandidates(i) = 0;
         const auto ps = v.seeds[i];
         if (!ps.isKept())
@@ -699,7 +780,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
         }
         // the sharing: the other seeds (with >= shareMinHits hits) on this seed's hits; per other seed j the number of
         // hits it shares, counted at j's first shared hit (in this seed's hit order)
-        int nshare1 = 0, nshare2 = 0, share_max = 0;
+        int nshare1 = 0, nshare2 = 0, share_max = 0, nshare12 = 0;
         for (int k = 0; k < nh; ++k) {
           const uint32_t h = ps.hitRows()(k);
           for (const uint32_t *e = v.hitSeeds->begin(h), *e1 = v.hitSeeds->end(h); e < e1; ++e) {
@@ -723,11 +804,18 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::pca {
             if (!first)
               continue;
             ++nshare1;
+            nshare12 += k < 2;
             nshare2 += c >= 2;
             share_max = std::max(share_max, c);
           }
         }
         O(kNSharingSeeds) = nshare1, O(kNSharingSeeds2Hits) = nshare2, O(kMaxSharedHits) = share_max;
+        O(kNSharingSeedsFirstTwo) = nshare12;
+        // the density around the first two hits
+        if (nh >= 1)
+          O(kNNearHitsFirst) = nearHits(acc, v, ps.hitLayers()(0), ps.hitRows()(0));
+        if (nh >= 2)
+          O(kNNearHitsSecond) = nearHits(acc, v, ps.hitLayers()(1), ps.hitRows()(1));
       }  // for (i : seeds)
     }  // KernelComputeClassifierFeatures::operator()
   };  // class KernelComputeClassifierFeatures

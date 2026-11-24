@@ -34,14 +34,16 @@ namespace mkseeder {
   };
   // One row per quad: by its position in the sorted order the quad's row (the chain finder's output is not copied
   // into that order), by finish index f (the position in the pattern order) its quad row and its rank, by rank r (the cleaning
-  // order: the quads, then the triplets) its finish index, its sorted hits, its state (0 undecided, 1 kept, 2
-  // dropped) and the dropped quads charged to it (n_amb)
+  // order: the quads, then the triplets) its finish index, its sorted hits, its cleaning flags (bits 0-3: the sorted
+  // hit k is a merged-cluster candidate for dedup_mrg; bit 4: the quad's pT is at or above dedup_hpt_pt), its state (0
+  // undecided, 1 kept, 2 dropped) and the dropped quads charged to it (n_amb)
   GENERATE_SOA_LAYOUT(MkSeederCleanItemsLayout,
                       SOA_COLUMN(uint32_t, quadOfSortedIndex),
                       SOA_COLUMN(uint32_t, quadOfFinishIndex),
                       SOA_COLUMN(uint32_t, rankOfFinishIndex),
                       SOA_COLUMN(uint32_t, finishIndexOfRank),
                       SOA_COLUMN(MkSeederSortedHits, sortedHits),
+                      SOA_COLUMN(uint8_t, dedupFlags),
                       SOA_COLUMN(uint8_t, state),
                       SOA_COLUMN(int32_t, nAmbiguous))
   // One row per hit (cluster order): used by a kept quad

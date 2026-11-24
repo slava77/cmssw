@@ -4,8 +4,8 @@
 // The chain finder's kernels on the CPU backends (included by MkSeederKernels.h, after the helpers): one thread runs
 // the whole grid there (MkSeederDevice.dev.cc launches one block), so the GPU's splits and passes only cost time.
 // These paths keep the GPU kernels' arithmetic expression by expression and push in the same order; the differences
-// (per-stage details are at the functions): stage c has one item per candidate instead of kRows items, and the misses
-// are forwarded in the same loop; stages b, c and d test the cuts with a loose AVX2 prefilter before the exact test.
+// (per-stage details are at the functions): stage c forwards the misses in the same loop; stages b, c and d test the
+// cuts with a loose AVX2 prefilter before the exact test.
 // Only the serial and TBB backends instantiate them (kCpuAcc), and the GPU kernels are unchanged.
 
 #include <bit>
@@ -113,6 +113,11 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
         crs = def = 0;
       }
 #endif
+      template <typename TAcc>
+      ALPAKA_FN_ACC inline int stateAt(
+          const TAcc &acc, const ChainFinderInputs &finder, int q, float z0, float c) const {
+        return state(acc, finder.chainPositions[q], z0, c);
+      }
       // use: the state of position q alone, by the operations of states8 (the same bit as sweep()'s)
       template <typename TAcc>
       ALPAKA_FN_ACC inline int state1(const TAcc &acc, int q, float z0, float c) const {
@@ -206,8 +211,10 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
         return scalar();
       }
     };  // struct Router
+    // a GPU: the routing through the block's packed chain positions (tab, blockChainPositions(); nullptr: the SoA)
     struct NoRouter {
       static constexpr bool use32 = false;
+      const PackedChainPosition *tab = nullptr;
       ALPAKA_FN_HOST_ACC void init(const ChainFinderInputs &) {}
       template <typename TAcc>
       ALPAKA_FN_ACC void sweep(const TAcc &, float, float, uint32_t &, uint32_t &) const {}
@@ -217,9 +224,21 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
       }
       ALPAKA_FN_HOST_ACC int nextCrossedPositionFromMasks(int, const CandidateLine &, int, int &) const { return -1; }
       template <typename TAcc, typename F>
-      ALPAKA_FN_ACC int nextCrossedPosition(
-          const TAcc &acc, const ChainFinderInputs &, int, float, float, int, int &, F &&scalar) const {
+      ALPAKA_FN_ACC int nextCrossedPosition(const TAcc &acc,
+                                            const ChainFinderInputs &finder,
+                                            int p,
+                                            float z0,
+                                            float c,
+                                            int allow,
+                                            int &st,
+                                            F &&scalar) const {
+        if (tab)
+          return nextCrossedPositionT(acc, finder, tab, p, z0, c, allow, st);
         return scalar();
+      }
+      template <typename TAcc>
+      ALPAKA_FN_ACC int stateAt(const TAcc &acc, const ChainFinderInputs &finder, int q, float z0, float c) const {
+        return stateT(acc, finder, tab, q, z0, c);
       }
     };
     template <typename TAcc>
@@ -1613,7 +1632,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
           s.act = 0;
           if (!O_act[jj])
             continue;
-          // all the rows of the GPU's kRows items, in their order
+          // the whole window, as the GPU's item
 #ifdef MKSEEDER_CPU_AVX2
           s.qc = {(uint32_t)B_qb[jj], (uint32_t)B_qe[jj]};
           if (!(s.qc.first < s.qc.last))
@@ -1719,6 +1738,15 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                 return;
               Candidate t3 = c;
               t3.hits[2] = i, t3.positions[2] = p, t3.score = sc, t3.stage = st;
+              // pt_cut_c (a GPU applies it in the pass over the triplet queue: stageCNetFilterQueue)
+              if (finder.tripletPtMin > 0.f &&
+                  tripletBelowPtCut(
+                      acc,
+                      finder,
+                      finder.layers[finder.chainPositions[c.positions[0]].binnedLayerId()].firstHit() + c.hits[0],
+                      finder.layers[finder.chainPositions[c.positions[1]].binnedLayerId()].firstHit() + c.hits[1],
+                      ih))
+                return;
               if (stcOn) {
                 StcPend &q = stcP[nStc];
                 q.t3 = t3, q.L3 = L3, q.nq = nq;

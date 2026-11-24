@@ -198,7 +198,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
 
   // the fit of up to N seeds (lane l: n[l] hits lay[l][k], dh[l][k] in fit order; n[l] = 0: no seed): the helix
   // state at the first hit with the prior covariance, then the propagation to and the update with each hit; a lane
-  // stops at a step whose state is not finite. ok, par, err, chg, chi2 per lane with a seed
+  // stops at a step whose state is not finite. ok, par, err, chg, chi2 per lane with a seed; hitChi2Out (optional):
+  // each hit's chi2 increment (the hits of a stopped lane after its stop are not written)
   template <idx_t N, int kMaxHits, typename TAcc>
   ALPAKA_FN_ACC inline void fitSeeds(const TAcc &acc,
                                      const FitInputs &F,
@@ -209,7 +210,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
                                      float (*parOut)[6],
                                      float (*errOut)[21],
                                      int *chgOut,
-                                     float *chi2Out) {
+                                     float *chi2Out,
+                                     float (*hitChi2Out)[kMaxHits] = nullptr) {
     const FitParameters &P = F.parameters;
     Lanes<N> s;
     bool live[N];
@@ -253,9 +255,11 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
       for (int l = 0; l < N; ++l) {
         if (!on[l])
           continue;
-        if (s.finite(l, Lanes<N>::kFitStep))
+        if (s.finite(l, Lanes<N>::kFitStep)) {
           chi2(l, 0, 0) += c2(l, 0, 0);
-        else
+          if (hitChi2Out)
+            hitChi2Out[l][k] = c2(l, 0, 0);
+        } else
           live[l] = false;
       }
     }
@@ -268,14 +272,15 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
     }
   }
 
-  // the propagations onto the last hit's plane that put the beam-line state on it to float precision (more solves of
-  // the path than mkFit's two): the TrajectorySeed made of it then needs no propagation onto the module's surface
-  // (MkSeederTrajectorySeedConverter propagateToSurface false)
+  // FitParameters::beamlineAtFirstHit 0 (the former chain): the propagations onto the last hit's plane that put the
+  // beam-line state on it to float precision (more solves of the path than mkFit's two)
   constexpr int kBeamlineLandings = 2;
 
   // the beam-line state of up to N seeds (n[l] >= 2 hits; 0: no seed) from their state at the last hit (par0, err0
-  // with the error rescaled, chg0): the backward fit through the hits to the first one, then onto the last hit's plane.
-  // ok and the state per lane with a seed
+  // with the error rescaled, chg0): the backward fit through the hits to the first one (its state on the first hit's
+  // plane, with every hit); with beamlineAtFirstHit 0 then carried onto the last hit's plane without material (in the
+  // parametrised field at the first hit: the perigee taken from there in the field at the last hit is off by about
+  // (dB/B) q r_last^2 / (2 R) in dxy). ok and the state per lane with a seed
   template <idx_t N, int kMaxHits>
   MKSEEDER_FIT_FLATTEN ALPAKA_FN_HOST_ACC inline void beamlines(const FitInputs &F,
                                                                 const int16_t (*lay)[kMaxHits],
@@ -320,21 +325,23 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
       for (int l = 0; l < N; ++l)
         bad[l] = bad[l] || (on[l] && !s.finite(l, Lanes<N>::kFinite));
     }
-    int16_t ly[N];
-    uint32_t h[N];
-    for (int l = 0; l < N; ++l) {
-      const int ll = n[l] > 0 ? l : l0;
-      ly[l] = lay[ll][n[ll] - 1], h[l] = dh[ll][n[ll] - 1];
-    }
-    mkf::MPlexHV<N> pnt, nrm, dir;
-    modulePlanes<N>(F, ly, h, pnt, nrm, dir);
-    const PropagationFlags pfNoMaterial = propagationFlags(F, false);
-    for (int r = 0; r < kBeamlineLandings; ++r) {
-      Lanes<N> out;
-      out.chg = s.chg;
-      mkf::MPlexQI<N> fail;
-      mkf::propagateHelixToPlaneMPlex<N>(s.err, s.par, s.chg, pnt, nrm, out.err, out.par, fail, N, pfNoMaterial);
-      s.par = out.par, s.err = out.err;
+    if (!F.parameters.beamlineAtFirstHit) {
+      int16_t ly[N];
+      uint32_t h[N];
+      for (int l = 0; l < N; ++l) {
+        const int ll = n[l] > 0 ? l : l0;
+        ly[l] = lay[ll][n[ll] - 1], h[l] = dh[ll][n[ll] - 1];
+      }
+      mkf::MPlexHV<N> pnt, nrm, dir;
+      modulePlanes<N>(F, ly, h, pnt, nrm, dir);
+      const PropagationFlags pfNoMaterial = propagationFlags(F, false);
+      for (int r = 0; r < kBeamlineLandings; ++r) {
+        Lanes<N> out;
+        out.chg = s.chg;
+        mkf::MPlexQI<N> fail;
+        mkf::propagateHelixToPlaneMPlex<N>(s.err, s.par, s.chg, pnt, nrm, out.err, out.par, fail, N, pfNoMaterial);
+        s.par = out.par, s.err = out.err;
+      }
     }
     for (int l = 0; l < N; ++l) {
       if (n[l] <= 0)
@@ -351,6 +358,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
   // rows (nullptr: all): the kept seeds to fit, the first *nRows entries (a subset of the n, see KernelFitRowList); the
   // lanes take them in that order and write their row's state. Each lane's fit is independent of the other lanes'
   // (element-wise MPlex arithmetic), so a seed's fit does not depend on the seeds that share its lane group.
+  // withBeamline: also the backward pass of a fitted seed (beamlines(): its state on the first hit's plane, for the
+  // first duplicate cleaning's inner helix parameters); hasBeamlineState is written for every fitted row
   class KernelFitQuads {
   public:
     template <typename TAcc>
@@ -360,7 +369,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
                                   SeedStatesView out,
                                   uint32_t n,
                                   const uint32_t *rows,
-                                  const uint32_t *nRows) const {
+                                  const uint32_t *nRows,
+                                  int withBeamline) const {
       const uint32_t m = rows ? *nRows : n;
       for (uint32_t g : cms::alpakatools::uniform_elements(acc, laneGroups(n))) {
         if (g * kLanes >= m)
@@ -384,12 +394,26 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
         float par[kLanes][6], err[kLanes][21], chi2[kLanes];
         int chg[kLanes];
         fitSeeds<kLanes, 4>(acc, fitInputs, lay, dh, nh, ok, par, err, chg, chi2);
+        bool bl[kLanes];
+        int nBl[kLanes];
+        float blPar[kLanes][6], blErr[kLanes][21];
+        int blChg[kLanes];
+        for (int l = 0; l < kLanes; ++l)
+          nBl[l] = withBeamline && nh[l] > 0 && ok[l] ? nh[l] : 0, bl[l] = false;
+        if (withBeamline)
+          beamlines<kLanes, 4>(fitInputs, lay, dh, nBl, par, err, chg, bl, blPar, blErr, blChg);
         for (int l = 0; l < kLanes; ++l) {
           const uint32_t i = g * kLanes + l;
           if (i >= m)
             break;
           out.fitOk(row[l]) = ok[l] ? 1 : 0;
           storeState(out, row[l], par[l], err[l], chg[l], chi2[l]);
+          if (withBeamline) {
+            const bool hasBl = nBl[l] > 0 && bl[l];
+            out.hasBeamlineState(row[l]) = hasBl ? 1 : 0;
+            if (hasBl)
+              storeBeamlineState(out, row[l], blPar[l], blErr[l], blChg[l]);
+          }
         }
       }
     }
@@ -406,7 +430,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
         flags[k] = skip[k] ? 0u : 1u;
         if (skip[k]) {
           const float p0[6] = {}, e0[21] = {};
-          out.fitOk(k) = 0;
+          out.fitOk(k) = 0, out.hasBeamlineState(k) = 0;
           storeState(out, k, p0, e0, 0, 0.f);
         }
       }
@@ -606,6 +630,143 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::fit {
             out.nHits() = s0.nHits();
           }
         }
+      }
+    }
+  };
+
+  // refit_out_pt: the outlier removal after the refit (the first *count, nullptr: all, of cap seeds), in passes of three
+  // kernels. Select (pass 1): a kept seed with >= 5 hits, a finite forward state with pT >= outlierPtMin and chi2 >
+  // outlierChi2 is active. Deltas: per active seed i and hit k (thread i * kMaxSeedHits + k), for a droppable hit (an
+  // outer-tracker hit, or a pixel hit when the seed has >= 4 pixel hits) the seed's chi2 minus the chi2 of the fit
+  // without hit k (-1: not droppable or that fit failed). Drop: per active seed, the hit with the largest delta >
+  // outlierChi2 (ties: the first) is removed (also from the extension's list) and the seed refit without it (the
+  // state, wasRefitted 1); it stays active while it has >= 5 hits. At most outlierMaxHits passes.
+  ALPAKA_FN_HOST_ACC inline uint32_t outlierSeedCount(uint32_t cap, const uint32_t *count) {
+    return count && *count < cap ? *count : cap;
+  }
+  ALPAKA_FN_ACC inline int seedPixelHits(const FitInputs &F, SeedHitsView seeds, uint32_t i) {
+    const auto row = seeds[i];
+    int npix = 0;
+    for (int k = 0; k < row.nHits(); ++k)
+      npix += F.layerGeometry[row.hitLayers()(k)].isPixel();
+    return npix;
+  }
+  class KernelOutlierSelect {
+  public:
+    template <typename TAcc>
+    ALPAKA_FN_ACC void operator()(const TAcc &acc,
+                                  FitInputs F,
+                                  SeedHitsView seeds,
+                                  SeedStatesView states,
+                                  uint32_t cap,
+                                  const uint32_t *count,
+                                  uint8_t *active) const {
+      const FitParameters &P = F.parameters;
+      const uint32_t n = outlierSeedCount(cap, count);
+      for (uint32_t i : cms::alpakatools::uniform_elements(acc, n)) {
+        const float ipt = alpaka::math::abs(acc, states.parameters(i)(3)), c2s = states.chi2(i);
+        active[i] = seeds.isKept(i) && seeds.nHits(i) >= 5 && ipt > 0.f && 1.f / ipt >= P.outlierPtMin &&
+                    c2s > P.outlierChi2;
+      }
+    }
+  };
+  class KernelOutlierDeltas {
+  public:
+    template <typename TAcc>
+    ALPAKA_FN_ACC void operator()(const TAcc &acc,
+                                  FitInputs F,
+                                  SeedHitsView seeds,
+                                  SeedStatesView states,
+                                  uint32_t cap,
+                                  const uint32_t *count,
+                                  const uint8_t *active,
+                                  float *delta) const {
+      constexpr int kH = ::mkseeder::kMaxSeedHits;
+      const uint32_t n = outlierSeedCount(cap, count);
+      for (uint32_t t : cms::alpakatools::uniform_elements(acc, n * kH)) {
+        const uint32_t i = t / kH;
+        const int k = int(t % kH);
+        delta[t] = -1.f;
+        if (!active[i])
+          continue;
+        const int nh = seeds.nHits(i);
+        if (k >= nh || (F.layerGeometry[seeds.hitLayers(i)(k)].isPixel() && seedPixelHits(F, seeds, i) < 4))
+          continue;
+        int16_t lay1[1][kH];
+        uint32_t dh1[1][kH];
+        int n1 = 0;
+        for (int m = 0; m < nh; ++m)
+          if (m != k)
+            lay1[0][n1] = seeds.hitLayers(i)(m), dh1[0][n1] = seeds.hitRows(i)(m), ++n1;
+        bool ok1[1] = {false};
+        float p1[1][6] = {}, e1[1][21] = {}, c1[1] = {};
+        int q1[1] = {};
+        fitSeeds<1, kH>(acc, F, lay1, dh1, &n1, ok1, p1, e1, q1, c1);
+        if (ok1[0])
+          delta[t] = states.chi2(i) - c1[0];
+      }
+    }
+  };
+  class KernelOutlierDrop {
+  public:
+    template <typename TAcc>
+    ALPAKA_FN_ACC void operator()(const TAcc &acc,
+                                  FitInputs F,
+                                  SeedHitsView seeds,
+                                  SeedStatesView states,
+                                  uint32_t cap,
+                                  const uint32_t *count,
+                                  uint8_t *active,
+                                  const float *delta) const {
+      constexpr int kH = ::mkseeder::kMaxSeedHits;
+      const FitParameters &P = F.parameters;
+      const uint32_t n = outlierSeedCount(cap, count);
+      for (uint32_t i : cms::alpakatools::uniform_elements(acc, n)) {
+        if (!active[i])
+          continue;
+        auto row = seeds[i];
+        const int nh = row.nHits();
+        int best = -1;
+        float bd = P.outlierChi2;
+        for (int k = 0; k < nh; ++k)
+          if (delta[i * kH + k] > bd)
+            bd = delta[i * kH + k], best = k;
+        if (best < 0) {
+          active[i] = 0;
+          continue;
+        }
+        int16_t lay[1][kH];
+        uint32_t dh[1][kH];
+        int n1 = 0;
+        for (int m = 0; m < nh; ++m)
+          if (m != best)
+            lay[0][n1] = row.hitLayers()(m), dh[0][n1] = row.hitRows()(m), ++n1;
+        bool ok[1] = {false};
+        float p[1][6] = {}, e[1][21] = {}, c[1] = {};
+        int q[1] = {};
+        fitSeeds<1, kH>(acc, F, lay, dh, &n1, ok, p, e, q, c);
+        if (!ok[0]) {  // (the deltas' fit of the same hits worked)
+          active[i] = 0;
+          continue;
+        }
+        // the removed hit: also from the extension's list
+        const int16_t rl = row.hitLayers()(best);
+        const uint32_t rh = row.hitRows()(best);
+        const int ne = row.nExtensionHits();
+        for (int x = 0; x < ne; ++x)
+          if (row.extensionLayers()(x) == rl && row.extensionHits()(x) == rh) {
+            for (int m = x; m + 1 < ne; ++m)
+              row.extensionLayers()(m) = row.extensionLayers()(m + 1),
+              row.extensionHits()(m) = row.extensionHits()(m + 1);
+            row.nExtensionHits() = ne - 1;
+            break;
+          }
+        row.nHits() = n1;
+        for (int k = 0; k < n1; ++k)
+          row.hitLayers()(k) = lay[0][k], row.hitRows()(k) = dh[0][k];
+        states.wasRefitted(i) = 1;
+        storeState(states, i, p[0], e[0], q[0], c[0]);
+        active[i] = n1 >= 5;
       }
     }
   };

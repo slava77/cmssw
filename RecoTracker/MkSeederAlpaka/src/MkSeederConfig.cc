@@ -134,6 +134,9 @@ namespace mkseeder {
 
       read(j, "dedup", c.quadMinSharedHitsToDrop);
       read(j, "dedup_inner", c.innermostFirst);
+      read(j, "dedup_mrg", c.quadDedupMerged);
+      read(j, "dedup_hpt", c.quadDedupHighPt);
+      read(j, "dedup_hpt_pt", c.quadDedupHighPtThreshold);
       read(j, "trip_clean_min", c.tripletMinSharedHitsToDrop);
       read(j, "trip_veto_quad", c.tripletVetoBySingleQuad);
       read(j, "trip_veto_fk", c.tripletVetoMaxQuadFakeScore);
@@ -141,6 +144,7 @@ namespace mkseeder {
       read(j, "min_pix", c.minPixelHits);
       read(j, "min_pix_ot", c.minPixelHitsOuterTrackerThird);
       read(j, "clf_lorentz", c.classifierLorentzSizeX);
+      read(j, "clf_ext", c.classifierExtendedFeatures);
       read(j, "d0_max_ot", c.d0MaxOuterTrackerThird);
       read(j, "trip_dnn", c.tripletMlpCut);
       read(j, "trip_dnn_ext", c.tripletMlpRescueOuterTrackerHits);
@@ -156,6 +160,8 @@ namespace mkseeder {
       read(j, "dup_hpt_dphi0", c.dupHighPtDPhi0);
       read(j, "dup_hpt_dphi1", c.dupHighPtDPhi1);
       read(j, "dup_hpt_dz", c.dupHighPtDZ);
+      read(j, "dup_hpt_sig", c.dupHighPtMaxSigma);
+      read(j, "dup_hpt_shared", c.dupHighPtMinSharedHits);
       read(j, "dup_merge", c.dupMergeMode);
       read(j, "dup_merge_ot", c.dupMergeOuterTracker);
       read(j, "dup_merge_ot_sig", c.dupMergeOuterTrackerSigma);
@@ -168,6 +174,17 @@ namespace mkseeder {
       read(j, "dup_ns_dz", c.dupNoShareMaxDZ);
       read(j, "dup_ns_merge", c.dupNoShareMerge);
       read(j, "dup_ns_res", c.dupNoShareMaxResidual);
+      read(j, "dup_inner", c.dupInnerState);
+      read(j, "pt_cut_c", c.tripletPtMin);
+      read(j, "pt_cut_fit", c.fitPtMin);
+      read(j, "pt_cut_fit_nsig", c.fitPtMinNSigma);
+      read(j, "pt_cut_d", c.quadPtMin);
+      read(j, "pt_cut_post", c.postPtMin);
+      read(j, "pt_cut_post_nsig", c.postPtMinNSigma);
+      read(j, "sel_pt_lst", c.selectionPtMin);
+      read(j, "sel_pt_lst_nsig", c.selectionPtMinNSigma);
+      read(j, "sel_pt_lst_margin", c.selectionPtMargin);
+      read(j, "lps_mid_field", c.lastPixelStateMidField);
 
       read(j, "ps_mark", c.psMark.mode);
       read(j, "ps_pt", c.psMark.ptMin);
@@ -207,6 +224,14 @@ namespace mkseeder {
       read(j, "ext_min_ot", c.extensionMinOuterTrackerHits);
       read(j, "ext_min_ot_mk", c.extensionMinOuterTrackerHitsMarked);
       read(j, "ext_path_bonus", c.extensionPathBonus);
+      read(j, "refit_out_pt", c.refitOutlierPtMin);
+      read(j, "refit_out_chi2", c.refitOutlierChi2);
+      read(j, "refit_out_n", c.refitOutlierMaxHits);
+      read(j, "ext_hpt_pt", c.extensionHighPtThreshold);
+      read(j, "ext_wx_hpt", c.extensionWindowXHighPt);
+      read(j, "ext_wy_hpt", c.extensionWindowYHighPt);
+      read(j, "ext_amb", c.extensionAmbiguity);
+      read(j, "ext_amb_ds", c.extensionAmbiguityDScore);
 
       read(j, "pix_fill", c.pixelFillMode);
       read(j, "pix_fill_ov", c.pixelFillOverlaps);
@@ -229,6 +254,7 @@ namespace mkseeder {
         read(jf, "prior_sigma", c.fitPriorSigma);
         read(jf, "prior_scale", c.fitPriorScale);
         read(jf, "bl_err_rescale", c.fitBeamlineErrorRescale);
+        read(jf, "bl_first", c.fitBeamlineAtFirstHit);
         // the fit of the working point: mode 1 (the Kalman fit over the hits), the position not taken from the
         // first hit, no beam-line state test
         requireSupported<int>(jf, "mode", [](int v) { return v == 1; });
@@ -247,7 +273,6 @@ namespace mkseeder {
                               "dedup_helix",
                               "c_win_mode",
                               "ext_max_pix",
-                              "dup_hpt_shared",
                               "dup_hpt_ns"})
         requireSupported<int>(j, key, isZero);
       for (const char *key : {"trip_max_score",

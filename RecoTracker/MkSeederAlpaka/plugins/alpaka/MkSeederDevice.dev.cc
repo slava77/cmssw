@@ -46,7 +46,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
       // the network before its pushes)
       const int spare = 2 * view.chain.nPositions;
       auto nextFiltered = [&](int p) {
-        if (!view.chain.useStageCNet)
+        if (!view.chain.useStageCNet && !(view.tripletPtMin > 0.f))
           return -1;
         for (int q = p + 1; q < view.chain.nPositions; ++q)
           if (binnedLayerIds[q] >= 0)
@@ -70,8 +70,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
               queue, make_workdiv<Acc1D>(1024, kThreads), KernelScanQuadWindows{}, view, queues, p, quadPieces);
           alpaka::exec<Acc1D>(
               queue, wq, KernelExtendToQuads{}, view, queues, p, quadPieces, KernelExtendToQuads::kPairs);
+          // (the forwarding, a light kernel striding over the triplets: 128 blocks were faster than 1024 or 256)
           alpaka::exec<Acc1D>(
-              queue, make_workdiv<Acc1D>(1024, kThreads), KernelForwardQuadCandidates{}, view, queues, p, quadPieces);
+              queue, make_workdiv<Acc1D>(128, kThreads), KernelForwardQuadCandidates{}, view, queues, p, quadPieces);
         }
         alpaka::exec<Acc1D>(queue, make_workdiv<Acc1D>(4, kThreads), KernelReleaseConsumedChunks{}, view, queues, p);
       }
@@ -143,8 +144,13 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     // (candidate, hit) pairs (KernelScanQuadWindows), 512k = 4 MB
     constexpr uint32_t kPieceCapacity = kGpu ? 262144 : 0, kPairCapacity = kGpu ? 524288 : 0;
     auto pieceBuffer = make_device_buffer<uint32_t[]>(queue, 2 + 2 * (kPieceCapacity + kPairCapacity));
-    const mkseeder::WorkPieces pieces{pieceBuffer.data(), kPieceCapacity},
-        quadPieces{pieceBuffer.data() + 1 + 2 * kPieceCapacity, kPairCapacity};
+    // the stage-b pieces' windows (WorkPieces::window; a GPU)
+    auto pieceWindowBuffer = make_device_buffer<uint32_t[]>(
+        queue, std::max<uint32_t>(1u, mkseeder::WorkPieces::kWindowWords * kPieceCapacity));
+    mkseeder::WorkPieces pieces{pieceBuffer.data(), kPieceCapacity};
+    if constexpr (kGpu)
+      pieces.window = pieceWindowBuffer.data();
+    const mkseeder::WorkPieces quadPieces{pieceBuffer.data() + 1 + 2 * kPieceCapacity, kPairCapacity};
     for (int sd = 0; sd < 2; ++sd) {
       // each side starts with empty queues and the whole pool
       memsetColumn(queue, Q.queues.count().data(), nq, 0);

@@ -152,12 +152,14 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     uint32_t hits[4];
     float score, fakeScore;
     uint8_t tripletFailedMlp = 0;
+    float pt = 0;  // a quad's: the chain finder's helix pT (triplet seeds 0)
   };
   ALPAKA_FN_HOST_ACC inline void storeQuad(QuadsView quads, uint32_t i, const Quad &q) {
     auto row = quads[i];
     for (int k = 0; k < 4; ++k)
       row.layers()(k) = q.layers[k], row.hits()(k) = q.hits[k];
     row.score() = q.score, row.fakeScore() = q.fakeScore, row.tripletFailedMlp() = q.tripletFailedMlp;
+    row.pt() = q.pt;
   }
 
   // The chain finder's constants that depend on the event (its beam spot and hit counts)
@@ -211,6 +213,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     // ps_seed, ps_seed_pt, ps_seed_curv (stage d's quads), ps_c2 (stage c's OT third hits of two-pixel starts)
     int psSeed = 0, psStageC2 = 0, psSeedRange = 0, psLow = 0;
     float psSeedPtMin = 0, psSeedSigma = 0;
+    // pt_cut_c (> 0): stage c drops the triplets whose three hits' circle has a lower pT
+    // (max of pt_cut_c and pt_cut_d: stage d's helix pT is the same circle of the triplet's three hits)
+    float tripletPtMin = 0;
   };
 
   // ---- the steps after the seed fit on the device (MkSeederPostKernels.h)
@@ -223,6 +228,11 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
         extensionBranchingMaxPixelLayers, extensionMinOTMarked;
     float extensionPathBonus;
     float extensionSigma, extensionWindowX[2], extensionWindowY[2];
+    // ext_hpt_pt > 0: at a seed helix pT >= it the windows' a-terms are ext_wx_hpt / ext_wy_hpt (ext_wx[0] / ext_wy[0]
+    // otherwise); ext_amb (needs ext_hpt_pt): a seed that takes one hit per layer (K 1) leaves a layer empty when its two
+    // best hits' scores differ by < ext_amb_ds (an ambiguous layer)
+    float extensionHighPtThreshold, extensionWindowXHighPt, extensionWindowYHighPt, extensionAmbiguityDScore;
+    int extensionAmbiguity;
     int pixelFillMode, pixelFillOverlaps;
     float pixelFillSigma, pixelFillWeights[4], pixelFillSigmaDisc;
   };
@@ -351,6 +361,12 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     int useParametrizedField, applyMaterial;
     // the seed fit's prior (MkSeederConfig fitPriorSigma, fitPriorScale) and the beam-line refit's error rescale
     float priorSigma[6], priorScale, beamlineErrorRescale;
+    // MkSeederConfig fitBeamlineAtFirstHit: 1 the beam-line state stays on the first hit's plane, 0 it is carried onto
+    // the last hit's plane (kBeamlineLandings)
+    int beamlineAtFirstHit;
+    // refit_out_pt (> 0: on), refit_out_chi2, refit_out_n: the post step's outlier removal (KernelRemoveOutliers)
+    float outlierPtMin, outlierChi2;
+    int outlierMaxHits;
   };
   struct FitInputs {
     int refitEnabled;
@@ -375,6 +391,10 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     double beamSpot[5];  // x0, y0, z0, dxdz, dydz
     SeedFeaturesView features;
     SeedPerigeeView perigee;
+    // the beam-line states are on the seed's first hit's plane (FitParameters::beamlineAtFirstHit), else its last's
+    int beamlineAtFirstHit;
+    // the state at the last pixel hit in the field at the chord's midpoint (MkSeederConfig lastPixelStateMidField)
+    int pixelStateMidField;
   };
 
   // the inputs of the classifier's other features (hits, circle, clusters, sharing) of the final seeds (after
@@ -404,6 +424,12 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     OTHitsView otHits;
     SeedPerigeeView perigee;
     float psCurvatureResolution = 0.25f;
+    // the final seeds' states: the forward fit's state at the last hit (parameters, covariance, charge) and, with
+    // hasBeamlineState, the backward fit's state on the first hit's plane (beamline*; its beam-line closest approach
+    // is the perigee above); read by the fit features (clf_ext, MkSeederFitFeatureKernels.h)
+    SeedStatesConstView states;
+    // the density features (n_near0, n_near1): the layers' bin starts (layers: firstHit, firstBinStart)
+    BinStartsView binStarts;
   };
 }  // namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder
 

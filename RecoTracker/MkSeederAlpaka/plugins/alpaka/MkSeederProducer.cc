@@ -50,6 +50,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
         for (int c = 0; c < 6; ++c)
           hits.covariance(i)(c) = 0.f;
         hits.mergedTag(i) = 0;
+        hits.rzpi(i) = ::mkseeder::MkSeederHitRZPI{0.f, 0.f, 0.f, 0.f};
       }
     }
   }  // namespace
@@ -813,7 +814,10 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
         mkseeder::CleanParameters &C = cleanInputs_.parameters;
         C.flagFailedTriplets = c.tripletMlpRescueOuterTrackerHits > 0 && c.tripletMlpCut > 0.f;
         C.dedup = c.quadMinSharedHitsToDrop, C.dedupInner = c.innermostFirst;
-        C.nSharedHitWalk = std::clamp(5 - c.quadMinSharedHitsToDrop, 1, 4),
+        C.dedupMerged = c.mergedTagMode > 0 ? c.quadDedupMerged : 0;
+        C.dedupHighPt = c.quadDedupHighPt, C.dedupHighPtThreshold = c.quadDedupHighPtThreshold;
+        C.nSharedHitWalk = std::clamp(
+            5 - (C.dedupHighPt > 0 ? std::min(C.dedup, C.dedupHighPt) : c.quadMinSharedHitsToDrop), 1, 4),
         C.tripCleanMin = c.tripletMinSharedHitsToDrop;
         C.tripletVetoMaxQuadFakeScore = c.tripletVetoMaxQuadFakeScore;
         C.tripletVetoMaxTripletScore = c.tripletVetoMaxTripletScore;
@@ -869,6 +873,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
       v.psSeed = seederConfig.psSeed, v.psStageC2 = seederConfig.psStageC2;
       v.psSeedPtMin = seederConfig.psSeedPtMin, v.psSeedSigma = seederConfig.psSeedSigma;
       v.psSeedRange = seederConfig.psSeedRange, v.psLow = seederConfig.psMark.lowPtMin > 0.f;
+      // pt_cut_d: stage d's pte is the circle of the triplet's three hits, as pt_cut_c's: the same cut, applied where
+      // the triplet is made (no stage-d work for it at any position)
+      v.tripletPtMin = std::max(seederConfig.tripletPtMin, seederConfig.quadPtMin);
     }
     if constexpr (kGpu) {
       // a GPU: the OT1-3 P hits' frames only (computed below)
@@ -906,6 +913,10 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
     pc.extensionSigma = cfg.extensionSigma;
     pc.extensionWindowX[0] = cfg.extensionWindowX[0], pc.extensionWindowX[1] = cfg.extensionWindowX[1];
     pc.extensionWindowY[0] = cfg.extensionWindowY[0], pc.extensionWindowY[1] = cfg.extensionWindowY[1];
+    pc.extensionHighPtThreshold = cfg.extensionHighPtThreshold;
+    pc.extensionWindowXHighPt = cfg.extensionWindowXHighPt, pc.extensionWindowYHighPt = cfg.extensionWindowYHighPt;
+    pc.extensionAmbiguity = cfg.extensionHighPtThreshold > 0 ? cfg.extensionAmbiguity : 0;
+    pc.extensionAmbiguityDScore = cfg.extensionAmbiguityDScore;
     pc.pixelFillMode = cfg.pixelFillMode, pc.pixelFillOverlaps = cfg.pixelFillOverlaps,
     pc.pixelFillSigma = cfg.pixelFillSigma;
     for (int k = 0; k < 4; ++k)
@@ -948,6 +959,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
       for (int a = 0; a < 6; ++a)
         C.priorSigma[a] = seederConfig.fitPriorSigma[a];
       C.priorScale = seederConfig.fitPriorScale, C.beamlineErrorRescale = seederConfig.fitBeamlineErrorRescale;
+      C.beamlineAtFirstHit = seederConfig.fitBeamlineAtFirstHit;
+      C.outlierPtMin = seederConfig.refitOutlierPtMin, C.outlierChi2 = seederConfig.refitOutlierChi2;
+      C.outlierMaxHits = seederConfig.refitOutlierMaxHits;
       F.material = MaterialView(tables.material->const_view());
       F.modules = ModulesView(tables.modules->const_view());
       F.layerGeometry = layerGeometryView;
@@ -1043,6 +1057,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
     C.maxSigma2 = c.dupMaxSigma * c.dupMaxSigma, C.dphi = c.dupMaxDPhi, C.dz = c.dupMaxDZ;
     C.highPtThreshold = c.dupHighPtThreshold, C.highPtMaxDPhi0 = c.dupHighPtDPhi0, C.highPtMaxDPhi1 = c.dupHighPtDPhi1;
     C.highPtMaxDz = c.dupHighPtDZ;
+    C.highPtMaxSigma2 = c.dupHighPtMaxSigma * c.dupHighPtMaxSigma;
+    C.highPtShared = c.mergedTagMode > 0 ? c.dupHighPtMinSharedHits : 0;
     C.deta = c.dupNoShareMaxDEta, C.noShareEta = c.dupNoShareMinAbsEta;
     const float nsSig = c.dupNoShareMaxSigma > 0 ? c.dupNoShareMaxSigma : c.dupMaxSigma;
     C.noShareMaxSigma2 = nsSig * nsSig, C.noShareDphi = c.dupNoShareMaxDPhi > 0 ? c.dupNoShareMaxDPhi : c.dupMaxDPhi;
@@ -1064,6 +1080,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
     C.mergeOTSigma2 = c.dupMergeOuterTrackerSigma * c.dupMergeOuterTrackerSigma;
     C.mergeOTMaxScore = c.dupMergeOuterTrackerMaxScore;
     C.psCurvatureSigma = c.psCurvatureSigma, C.psCurvatureResolution = c.psCurvatureResolution;
+    C.ptCut = pass == 1 ? c.fitPtMin : c.postPtMin, C.ptCutNSigma = pass == 1 ? c.fitPtMinNSigma : c.postPtMinNSigma;
     v.layers = postInputs_.layers, v.otHits = postInputs_.otHits;
     return v;
   }
@@ -1121,10 +1138,12 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
       mkseeder::markDroppedProbes(
           queue, SeedHitsConstView(probe->const_view()), &cleanCounters_->data()->nProbes, nP, fitSkip->data());
     }
+    // dup_inner: the fits also with their backward pass (the state on the first hit's plane) for the helices
+    const bool dupInner = seederConfig_->dupInnerState > 0;
     std::optional<mkseeder::MkSeederSeedStatesDeviceCollection> fits;
     fits.emplace(queue, int32_t(nK));
     mkseeder::fitSeedHits(
-        queue, fitInputs_, kept, SeedStatesView(fits->view()), nK, fitSkip ? fitSkip->data() : nullptr);
+        queue, fitInputs_, kept, SeedStatesView(fits->view()), nK, fitSkip ? fitSkip->data() : nullptr, dupInner);
     std::optional<mkseeder::MkSeederSeedHelicesDeviceCollection> helices;
     helices.emplace(queue, int32_t(nK));
     mkseeder::computeSeedHelices(queue,
@@ -1133,7 +1152,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
                                  nK,
                                  nullptr,
                                  SeedHelicesView(helices->view()),
-                                 fitInputs_.parameters.bField);
+                                 fitInputs_.parameters.bField,
+                                 dupInner);
     // the first duplicate cleaning: the post step's input (nK rows, its count on the device) with its quality
     std::optional<mkseeder::MkSeederSeedsDeviceCollection> postSeeds;
     postSeeds.emplace(queue, int32_t(nK), int32_t(nK), int32_t(nK), 1, 1);
@@ -1170,7 +1190,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
                                  nK,
                                  nPost,
                                  SeedHelicesView(postHelices->view()),
-                                 fitInputs_.parameters.bField);
+                                 fitInputs_.parameters.bField,
+                                 dupInner);
     makeFinalSeeds(nK);
     {
       mkseeder::DupInputs v = dupInputs(2);
@@ -1207,6 +1228,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
         pv.beamSpot[k] = beamSpotDouble_[k];
       pv.features = SeedFeaturesView(features->view());
       pv.perigee = SeedPerigeeView(finalSeeds->view().perigee());
+      pv.beamlineAtFirstHit = fitInputs_.parameters.beamlineAtFirstHit;
+      pv.pixelStateMidField = seederConfig_->lastPixelStateMidField;
       mkseeder::computeSeedPerigees(queue, pv);
       if (produceLastPixelStates_) {
         pixelStates.emplace(queue, int32_t(nK));
@@ -1229,7 +1252,18 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
       nv.features = pv.features;
       nv.psMark = seederConfig_->psMark.mode, nv.layers = postInputs_.layers, nv.otHits = postInputs_.otHits;
       nv.perigee = pv.perigee, nv.psCurvatureResolution = seederConfig_->psCurvatureResolution;
+      nv.states = pv.states;
+      nv.binStarts = finderInputs_[0].binStarts;
       mkseeder::computeClassifierFeatures(queue, nv);
+      // clf_ext: the fit features of the v5 classifier (one more forward and backward pass per final seed)
+      if (seederConfig_->classifierExtendedFeatures)
+        mkseeder::computeFitFeatures(queue, fitInputs_, pv);
+      // sel_pt_lst: the seeds LST's pLS acceptance drops, not selected (isDropped, after the sharing features)
+      if (seederConfig_->selectionPtMin > 0.f)
+        mkseeder::applySelectionPtCut(queue,
+                                      pv,
+                                      seederConfig_->selectionPtMin - seederConfig_->selectionPtMargin,
+                                      seederConfig_->selectionPtMinNSigma);
     }
     putProducts();
   }  // MkSeederProducer::produceSeeds()

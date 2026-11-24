@@ -44,8 +44,10 @@ namespace mkseeder {
                       SOA_EIGEN_COLUMN(MkSeederExtensionHitRows, extensionHits),
                       SOA_COLUMN(uint32_t, label))
 
-  // One row per seed: its state at its last hit (fitOk: the fit worked; wasRefitted: the post step refitted it
-  // because its hits changed), the state at the beam line (hasBeamlineState)
+  // One row per seed: its state at its last hit (the forward fit's; fitOk: the fit worked; wasRefitted: the post step
+  // refitted it because its hits changed) and its "beam-line" state (hasBeamlineState): the backward fit's state
+  // through all its hits, on its first hit's module plane (MkSeederConfig fitBeamlineAtFirstHit 0: carried onto the
+  // last hit's plane), the start of the pixel track's perigee and of the duplicate cleanings' inner helix
   GENERATE_SOA_LAYOUT(MkSeederSeedStatesLayout,
                       SOA_COLUMN(uint8_t, fitOk),
                       SOA_COLUMN(uint8_t, wasRefitted),
@@ -58,8 +60,9 @@ namespace mkseeder {
                       SOA_EIGEN_COLUMN(MkSeederStateParameters, beamlineParameters),
                       SOA_EIGEN_COLUMN(MkSeederStateCovariance, beamlineCovariance))
 
-  // One row per seed: the helix of its state at the beam line for the duplicate cleaning: q /
-  // pT, cot(theta), phi0, z0, eta and the variances of q / pT and cot(theta)
+  // One row per seed: the helix of its state at its closest approach to (0, 0) in xy for the duplicate cleaning (from
+  // the backward fit's first-hit state, or the forward fit's last-hit state: MkSeederConfig dupInnerState): q / pT,
+  // cot(theta), phi0, z0, eta and the variances of q / pT and cot(theta)
   GENERATE_SOA_LAYOUT(MkSeederSeedHelicesLayout,
                       SOA_COLUMN(float, qOverPt),
                       SOA_COLUMN(float, cot),
@@ -81,8 +84,8 @@ namespace mkseeder {
   GENERATE_SOA_LAYOUT(MkSeederSeedClusterIndicesLayout,
                       SOA_EIGEN_COLUMN(MkSeederSeedHitClusterIndices, hitClusterIndex))
 
-  // One row per final seed: its pixel track (MkSeederPcaKernels.h: the beam-line state at its point of closest approach
-  // to the beam line, as TrackFromSeedProducer makes it of the beam-line seed): the status (kPerigeeValid; a closest
+  // One row per final seed: its pixel track (MkSeederPcaKernels.h: the beam-line state, on the first hit's plane, at its
+  // point of closest approach to the beam line, as TrackFromSeedProducer makes it of a seed): the status (kPerigeeValid; a closest
   // approach that did not converge: kPerigeeFailedFit, the track of a failed fit; a beam-line state that does not
   // convert: kPerigeeNone, no track), the charge, the reference point, the momentum and the perigee covariance
   // (reco::TrackBase's: the lower triangle, row by row)

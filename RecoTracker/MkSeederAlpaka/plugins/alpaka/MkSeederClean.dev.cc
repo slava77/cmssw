@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <type_traits>
 
 #include <alpaka/alpaka.hpp>
 
@@ -114,16 +115,37 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     sortLists(queue, v.hitItems, nTot);
     // 4. the quads' cleaning (the rounds, then what they left in one block) and n_amb; 5. the triplet veto
     const auto w1 = make_workdiv<Acc1D>(1u, kCompleteThreads);
-    if (v.parameters.dedup > 0) {
-      for (int k = 0; k < v.parameters.nQuadRounds; ++k)
-        alpaka::exec<Acc1D>(queue, wn, KernelCleanQuadsRound{}, v, k);
-      alpaka::exec<Acc1D>(queue, w1, KernelCleanQuadsComplete{}, v, v.parameters.nQuadRounds);
-      alpaka::exec<Acc1D>(queue, wn, KernelResolveAmbiguousQuads{}, v);
+    if constexpr (!std::is_same_v<Device, alpaka::DevCpu>) {
+      // a GPU: the compacted rounds (at least one: round 0 makes the first list); the rounds after the first over the
+      // previous round's list on a small grid (kCompactRoundBlocks: 64 measured best of 16 - 4096)
+      constexpr uint32_t kCompactRoundBlocks = 64;
+      const auto wr = make_workdiv<Acc1D>(std::min(divide_up_by(cap, 128u), kCompactRoundBlocks), 128u);
+      auto listBuffer = make_device_buffer<uint32_t[]>(queue, 2 * size_t(cap));
+      const CleanRoundLists rl{{listBuffer.data(), listBuffer.data() + cap}};
+      if (v.parameters.dedup > 0) {
+        const int nr = std::max(v.parameters.nQuadRounds, 1);
+        for (int k = 0; k < nr; ++k)
+          alpaka::exec<Acc1D>(queue, k == 0 ? wn : wr, KernelCleanRoundCompact<true>{}, v, rl, k);
+        alpaka::exec<Acc1D>(queue, w1, KernelCleanCompleteCompact<true>{}, v, rl, nr);
+        alpaka::exec<Acc1D>(queue, wn, KernelResolveAmbiguousQuads{}, v);
+      }
+      alpaka::exec<Acc1D>(queue, wn, KernelMarkQuadHitsUsed{}, v);
+      const int nr = std::max(v.parameters.nTripletRounds, 1);
+      for (int k = 0; k < nr; ++k)
+        alpaka::exec<Acc1D>(queue, k == 0 ? wn : wr, KernelCleanRoundCompact<false>{}, v, rl, k);
+      alpaka::exec<Acc1D>(queue, w1, KernelCleanCompleteCompact<false>{}, v, rl, nr);
+    } else {
+      if (v.parameters.dedup > 0) {
+        for (int k = 0; k < v.parameters.nQuadRounds; ++k)
+          alpaka::exec<Acc1D>(queue, wn, KernelCleanQuadsRound{}, v, k);
+        alpaka::exec<Acc1D>(queue, w1, KernelCleanQuadsComplete{}, v, v.parameters.nQuadRounds);
+        alpaka::exec<Acc1D>(queue, wn, KernelResolveAmbiguousQuads{}, v);
+      }
+      alpaka::exec<Acc1D>(queue, wn, KernelMarkQuadHitsUsed{}, v);
+      for (int k = 0; k < v.parameters.nTripletRounds; ++k)
+        alpaka::exec<Acc1D>(queue, wn, KernelCleanTripletsRound{}, v, k);
+      alpaka::exec<Acc1D>(queue, w1, KernelCleanTripletsComplete{}, v, v.parameters.nTripletRounds);
     }
-    alpaka::exec<Acc1D>(queue, wn, KernelMarkQuadHitsUsed{}, v);
-    for (int k = 0; k < v.parameters.nTripletRounds; ++k)
-      alpaka::exec<Acc1D>(queue, wn, KernelCleanTripletsRound{}, v, k);
-    alpaka::exec<Acc1D>(queue, w1, KernelCleanTripletsComplete{}, v, v.parameters.nTripletRounds);
     // 6. the kept seeds in finish-index order, their outputs
     alpaka::exec<Acc1D>(queue, wn, KernelFillKeptKeys{}, v, sort.keys());
     const auto keptOrder = sort.sort(queue, v.count, {0});
@@ -210,7 +232,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                           uint32_t cap,
                           const uint32_t *count,
                           SeedHelicesView helices,
-                          float bField) {
+                          float bField,
+                          bool innerState) {
     if (cap == 0)
       return;
     alpaka::exec<Acc1D>(queue,
@@ -221,7 +244,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                         cap,
                         count,
                         helices,
-                        bField);
+                        bField,
+                        innerState ? 1 : 0);
   }
 
   void buildProbeSeeds(Queue &queue,

@@ -21,6 +21,12 @@ namespace mkseeder {
   // a hit's covariance: the 6 entries of the symmetric 3 x 3 matrix in a column order given by the layout
   using HitCovariance = Eigen::Matrix<float, 6, 1>;
 
+  // r, z, phi, 1 / r of a hit packed in 16 bytes: one 128-bit load in the window scans of stages b and c instead of four
+  // column loads (the same values as the columns)
+  struct alignas(16) MkSeederHitRZPI {
+    float r, z, phi, invR;
+  };
+
   // One row per hit. Within a layer the rows are in the layer's bin order; the
   // binning's input has them in cluster order (the order of the layer's clusters in its HitVec).
   GENERATE_SOA_LAYOUT(MkSeederHitsLayout,
@@ -53,6 +59,8 @@ namespace mkseeder {
                       // a pixel hit's merged-cluster candidate bits (MkSeederConfig mrg_*; 0 when off): charge per path
                       // length (bit 0), size excess along the local x (bit 1), along the local y (bit 2)
                       SOA_COLUMN(uint8_t, mergedTag),
+                      // r, z, phi, invR packed (bin order only: written by the binning's scatter)
+                      SOA_COLUMN(MkSeederHitRZPI, rzpi),
                       SOA_SCALAR(uint32_t, nHits))
 
   // One row per hit in cluster order: the hit's row in the bin order

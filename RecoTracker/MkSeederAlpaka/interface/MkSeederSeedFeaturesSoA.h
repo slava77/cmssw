@@ -74,9 +74,59 @@ namespace mkseeder {
       // the seed's pixel hits that are merged-cluster candidates (MkSeederHitsSoA::mergedTag != 0; 0 without mrg_tag)
       kNMergedBarrel,  // mrg_nb: on barrel layers
       kNMergedDisc,    // mrg_nd: on discs
+      // ---- appended for the v5 classifier (WPNov19); a model trained on the first kNV3Features reads only those.
+      // The fit features below are filled with clf_ext 1 (MkSeederConfig classifierExtendedFeatures; else
+      // kSeedFeatureNone), the density features always.
+      // the forward state at the last hit (the seed's TrajectorySeed state), no propagation
+      kFwdPt = kNMergedDisc + 1,  // pt_f
+      kFwdPtErrorRelative,        // pt_err_rel_f: sigma(1/pt) pt
+      kFwdThetaError,             // theta_err_f
+      kFwdPhiError,               // phi_err_f
+      // the perigee: the backward fit's state on the first hit's plane at the closest approach to the beam line (the
+      // pixel track's parameters); kSeedFeatureNone without a backward state or closest approach
+      kPerigeePt,                // pt_p
+      kPerigeePtErrorRelative,   // pt_err_rel_p
+      kPerigeeEtaError,          // eta_err_p
+      kPerigeePhiError,          // phi_err_p
+      kPerigeeDxy,               // dxy_p
+      kPerigeeDxyError,          // dxy_err_p
+      kPerigeeDz,                // dz_p (z-folded)
+      kPerigeeDzError,           // dz_err_p
+      // the forward state propagated back to the first hit's plane through the hits' planes (the backward pass's
+      // steps and material, without the updates: F'), then the same closest approach as the perigee (P); F' - P at
+      // the beam line as a pull (difference / sqrt(sigma_F'^2 + sigma_P^2)) and as the difference times pt_p. The
+      // q/pt, phi and dxy differences are signed by the perigee's charge
+      kDiffQOverPtPull,  // d_qpt_pull
+      kDiffQOverPtXPt,   // d_qpt_x_pt: q (q/pt_F' - q/pt_P) pt_P
+      kDiffCotPull,      // d_cot_pull (z-folded)
+      kDiffEtaXPt,       // d_eta_x_pt (z-folded)
+      kDiffPhiPull,      // d_phi_pull
+      kDiffPhiXPt,       // d_phi_x_pt
+      kDiffDxyPull,      // d_dxy_pull
+      kDiffDxyXPt,       // d_dxy_x_pt
+      kDiffDzPull,       // d_dz_pull (z-folded)
+      kDiffDzXPt,        // d_dz_x_pt (z-folded)
+      // the fits' chi2: the backward pass's (sum of its updates), its difference to the forward fit's (kSeedChi2),
+      // the largest per-hit chi2 (the forward filter's predicted chi2 of hits 3.., the backward pass's of the hits
+      // before the last two), the same over the outer-tracker hits (0 without one)
+      kBwdChi2,          // chi2_b
+      kBwdMinusFwdChi2,  // chi2_b_f
+      kHitChi2Max,       // hit_chi2_max
+      kHitChi2MaxOT,     // hit_chi2_max_ot
+      // the density: the other seeds (the sharing's eligible ones) on the seed's first or second hit; the other hits
+      // of the layer within 3 mrad in phi and 0.3 cm in z (barrel) or r (disc) of the seed's first and second hit
+      kNSharingSeedsFirstTwo,  // n_share_l12
+      kNNearHitsFirst,         // n_near0
+      kNNearHitsSecond,        // n_near1
       kNFeatures,
-      kNBaseFeatures = kPSNOTP
+      kNBaseFeatures = kPSNOTP,
+      kNV3Features = kNMergedDisc + 1
     };
+    // the inputs that the classifier mirrors with zFold (the sign of last z - first z)
+    constexpr bool isZFolded(int f) {
+      return f == kDz || f == kFirstHitZ || f == kLastHitZ || f == kPerigeeDz || f == kDiffCotPull ||
+             f == kDiffEtaXPt || f == kDiffDzPull || f == kDiffDzXPt;
+    }
   }  // namespace seedfeature
   constexpr float kSeedFeatureNone = -999.f;
   using MkSeederSeedModelInputs = Eigen::Matrix<float, seedfeature::kNFeatures, 1>;

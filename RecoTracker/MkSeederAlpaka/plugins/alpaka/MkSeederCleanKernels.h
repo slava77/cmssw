@@ -13,6 +13,8 @@
 #include "HeterogeneousCore/AlpakaInterface/interface/config.h"
 #include "HeterogeneousCore/AlpakaInterface/interface/workdivision.h"
 
+#include "RecoTracker/MkFitAlpakaMath/interface/math/TkBfield.h"
+
 #include "MkSeederClean.h"
 #include "MkSeederDeviceTypes.h"
 #include "MkSeederPhysicsConstants.h"
@@ -59,6 +61,42 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
         ns += a.hit[x] == b.hit[y] && a.hit[x] != 0xffffffffu;
     return ns;
   }
+  // the quads' cleaning count of the shared hits of the item (g, flags fa) with the item of rank r2: dedup_mrg, the
+  // shared merged-cluster candidates count as one in total
+  ALPAKA_FN_ACC inline int nSharedDedup(const CleanState &v, const MkSeederSortedHits &g, uint8_t fa, uint32_t r2) {
+    const MkSeederSortedHits b = v.items.sortedHits(r2);
+    if (!v.parameters.dedupMerged)
+      return nShared(g, b);
+    int ns = 0, nm = 0;
+    for (int x = 0; x < 4; ++x)
+      for (int y = 0; y < 4; ++y)
+        if (g.hit[x] == b.hit[y] && g.hit[x] != 0xffffffffu) {
+          if ((fa >> x) & 1)
+            ++nm;
+          else
+            ++ns;
+        }
+    return ns + (nm > 0);
+  }
+  // whether the item of rank r2 shares enough hits with the item (g, flags fa) for the worse of the two quads to be
+  // dropped: >= dedup, or >= dedup_hpt when both pTs are at or above dedup_hpt_pt (flags bit 4)
+  ALPAKA_FN_ACC inline bool dedupShares(const CleanState &v, const MkSeederSortedHits &g, uint8_t fa, uint32_t r2) {
+    const MkSeederSortedHits b = v.items.sortedHits(r2);
+    const int ns = nShared(g, b);
+    if (!(v.parameters.dedupMerged || v.parameters.dedupHighPt > 0))
+      return ns >= v.parameters.dedup;
+    // below the lowest threshold whatever the options: most pairs (one shared hit) end here
+    const int lo = v.parameters.dedupHighPt > 0 && v.parameters.dedupHighPt < v.parameters.dedup ? v.parameters.dedupHighPt
+                                                                                                  : v.parameters.dedup;
+    if (ns < lo)
+      return false;
+    const uint8_t fb = v.items.dedupFlags(r2);
+    const int thr = v.parameters.dedupHighPt > 0 && (fa & fb & 0x10) ? v.parameters.dedupHighPt : v.parameters.dedup;
+    if (ns < thr)
+      return false;
+    return (v.parameters.dedupMerged && (fa & 0xf) ? nSharedDedup(v, g, fa, r2) : ns) >= thr;
+  }
+
   // the items on hit h by rank: [first, last)
   ALPAKA_FN_ACC inline const uint32_t *listBegin(const MkSeederItemLists *lists, uint32_t h) { return lists->begin(h); }
   ALPAKA_FN_ACC inline const uint32_t *listEnd(const MkSeederItemLists *lists, uint32_t h) { return lists->end(h); }
@@ -151,6 +189,19 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
             g.hit[b] = g.hit[b - 1], g.hit[b - 1] = x;
           }
         v.items.sortedHits(r) = g;
+        // dedup_mrg / dedup_hpt (quads only)
+        uint8_t fl = 0;
+        if (r < nQ) {
+          if (v.parameters.dedupMerged)
+            for (int k = 0; k < 4 && g.hit[k] != 0xffffffffu; ++k) {
+              const uint8_t tag = v.hits.mergedTag(v.clusterOrder.binOrderPosition(g.hit[k]));
+              if (v.parameters.dedupMerged == 2 ? ::mkseeder::isStrongMergedCandidate(tag) : tag != 0)
+                fl |= uint8_t(1u << k);
+            }
+          if (v.parameters.dedupHighPt > 0 && q.pt() >= v.parameters.dedupHighPtThreshold)
+            fl |= 0x10;
+        }
+        v.items.dedupFlags(r) = fl;
         for (int k = 0; k < nh; ++k)
           v.hitItems->count(acc, g.hit[k]);
         uint8_t s = 0;
@@ -199,11 +250,13 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
   };
 
   // the quads' cleaning of the undecided quad of rank r: dropped if a kept better-ranked quad shares >= dedup hits
-  // with it, kept if every better-ranked quad sharing >= dedup hits is dropped; false: still undecided. The states
+  // with it, kept if every better-ranked quad sharing >= dedup hits is dropped (dedupShares: with dedup_mrg /
+  // dedup_hpt); false: still undecided. The states
   // only go from undecided to final, so the latest states of the others (other threads' included) can be read
   template <typename TAcc>
   ALPAKA_FN_ACC inline bool quadStep(const TAcc &acc, const CleanState &v, uint32_t r) {
     const MkSeederSortedHits g = v.items.sortedHits(r);
+    const uint8_t fl = v.items.dedupFlags(r);
     bool drop = false, blocked = false;
     for (int a = 0; a < 4 && !drop; ++a) {
       const uint32_t h = g.hit[a];
@@ -214,7 +267,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
         const uint8_t s2 = v.items.state(r2);
         if (s2 == 2)
           continue;
-        if (nShared(g, v.items.sortedHits(r2)) < v.parameters.dedup)
+        if (!dedupShares(v, g, fl, r2))
           continue;
         if (s2 == 1) {
           drop = true;
@@ -282,6 +335,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
 
   // a dropped quad's n_amb charge: the walk over the dedup-th shortest kept lists (lengths when it was cleaned,
   // ties by the hit's position), each from its latest (best-ranked below) kept quad; the first sharing >= dedup hits
+  // (dedupShares, as the cleaning: such a quad has >= min(dedup, dedup_hpt) raw shared hits, which the walk covers)
   class KernelResolveAmbiguousQuads {
   public:
     template <typename TAcc>
@@ -293,6 +347,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
         if (v.items.state(r) != 2)
           continue;
         const MkSeederSortedHits g = v.items.sortedHits(r);
+        const uint8_t fl = v.items.dedupFlags(r);
         int ln[4];
         for (int a = 0; a < 4; ++a) {
           int c = 0;
@@ -319,7 +374,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
             const uint32_t r2 = *(e - 1);
             if (r2 >= r || v.items.state(r2) != 1)
               continue;
-            if (nShared(g, v.items.sortedHits(r2)) >= v.parameters.dedup) {
+            if (dedupShares(v, g, fl, r2)) {
               alpaka::atomicAdd(acc, &v.items.nAmbiguous(r2), 1, alpaka::hierarchy::Blocks{});
               done = true;
               break;
@@ -419,6 +474,70 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
       return true;
     return false;
   }
+
+  // A GPU: the compacted rounds. Round 0 tests every item and appends the ones it leaves undecided to a list (its length
+  // = the round's undecided counter); round k > 0 tests only the list of round k - 1 and writes its own (two lists in
+  // turn), so the warps of the later rounds hold undecided items only (the plain rounds above test every item in every
+  // round, with few active lanes per warp). The decisions are the same: an item's state is fixed by the better-ranked
+  // items' final states, and the completion (KernelCleanCompleteCompact) decides what the last round left.
+  struct CleanRoundLists {
+    uint32_t *list[2];
+  };
+  template <bool kQuads>
+  class KernelCleanRoundCompact {
+  public:
+    template <typename TAcc>
+    ALPAKA_FN_ACC void operator()(const TAcc &acc, CleanState v, CleanRoundLists lists, int round) const {
+      uint32_t *const undecided = kQuads ? v.counters->undecidedAfterQuadRound : v.counters->undecidedAfterTripletRound;
+      const uint32_t nQ = v.counters->nQuads;
+      const uint32_t n = *v.count < v.cap ? *v.count : v.cap;
+      auto step = [&](uint32_t r) {
+        if constexpr (kQuads)
+          return v.items.state(r) == 0 && quadStep(acc, v, r);
+        else
+          return v.items.state(r) == 0 && tripletStep(acc, v, r, nQ);
+      };
+      uint32_t *out = lists.list[round & 1];
+      if (round == 0) {
+        const uint32_t first = kQuads ? 0u : nQ, last = kQuads ? std::min(nQ, v.cap) : n;
+        for (uint32_t i : cms::alpakatools::uniform_elements(acc, last > first ? last - first : 0u)) {
+          const uint32_t r = first + i;
+          if (step(r))
+            out[alpaka::atomicAdd(acc, &undecided[0], 1u, alpaka::hierarchy::Blocks{})] = r;
+        }
+        return;
+      }
+      const uint32_t m = undecided[round - 1];
+      const uint32_t *in = lists.list[(round - 1) & 1];
+      for (uint32_t i : cms::alpakatools::uniform_elements(acc, m)) {
+        const uint32_t r = in[i];
+        if (step(r))
+          out[alpaka::atomicAdd(acc, &undecided[round], 1u, alpaka::hierarchy::Blocks{})] = r;
+      }
+    }
+  };
+
+  // after the compacted rounds (one block): the passes over the last round's list
+  template <bool kQuads>
+  class KernelCleanCompleteCompact {
+  public:
+    template <typename TAcc>
+    ALPAKA_FN_ACC void operator()(const TAcc &acc, CleanState v, CleanRoundLists lists, int rounds) const {
+      uint32_t *const undecided = kQuads ? v.counters->undecidedAfterQuadRound : v.counters->undecidedAfterTripletRound;
+      const uint32_t m = undecided[rounds - 1];
+      if (m == 0)
+        return;
+      const uint32_t nQ = v.counters->nQuads;
+      const uint32_t *in = lists.list[(rounds - 1) & 1];
+      completeInOneBlock(acc, 0u, m, [&](uint32_t i) {
+        const uint32_t r = in[i];
+        if constexpr (kQuads)
+          return v.items.state(r) == 0 && quadStep(acc, v, r);
+        else
+          return v.items.state(r) == 0 && tripletStep(acc, v, r, nQ);
+      });
+    }
+  };
 
   // one round of the triplet veto
   class KernelCleanTripletsRound {
@@ -533,8 +652,12 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
     }
   };
 
-  // The duplicate cleaning's helix parameters of a fitted state (mkFit's CCS parameters x, y, z, 1/pT, phi, theta); zeros
-  // for a failed fit (checkFitOk); the first *count (nullptr: cap) seeds
+  // The duplicate cleaning's helix parameters of a fitted state (mkFit's CCS parameters x, y, z, 1/pT, phi, theta): the
+  // circle swung to its closest approach to (0, 0) in xy (phi0, z0), q/pT, cot(theta) and their variances; zeros for a
+  // failed fit (checkFitOk); the first *count (nullptr: cap) seeds. innerState 0: the forward fit's state at the last
+  // hit, in the constant field bField; innerState 1: the backward fit's state on the first hit's plane (the beam-line
+  // state, where hasBeamlineState; else the forward state), in the field at the state's position (TkBfield's Bz): the
+  // swing to the closest approach is then over the first hit's radius only
   class KernelComputeSeedHelices {
   public:
     template <typename TAcc>
@@ -544,17 +667,21 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
                                   uint32_t cap,
                                   const uint32_t *count,
                                   SeedHelicesView helices,
-                                  float bField) const {
+                                  float bField,
+                                  int innerState) const {
       const uint32_t n = count && *count < cap ? *count : cap;
       for (uint32_t i : cms::alpakatools::uniform_elements(acc, n)) {
         const auto t = states[i];
         float qpt = 0, cot = 0, phi0 = 0, z0 = 0, eta = 0, vqpt = 0, vcot = 0;
         if (!checkFitOk || t.fitOk()) {
-          const int q = t.charge();
-          const auto par = t.parameters();
+          const bool inner = innerState && t.hasBeamlineState();
+          const int q = inner ? t.beamlineCharge() : t.charge();
+          const auto par = inner ? t.beamlineParameters() : t.parameters();
+          const auto cov = inner ? t.beamlineCovariance() : t.covariance();
           const float phi = par(4), th = par(5);
           const float sth = alpaka::math::sin(acc, th);
-          const float R = 1.f / (par(3) * kSolOver100 * bField);
+          const float bz = inner ? ::mkfitdev::field::tkBz(par(0), par(1), par(2)) : bField;
+          const float R = 1.f / (par(3) * kSolOver100 * bz);
           const float cx = par(0) + q * R * alpaka::math::sin(acc, phi),
                       cy = par(1) - q * R * alpaka::math::cos(acc, phi);
           const float rc = std::hypot(cx, cy);
@@ -566,8 +693,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
           phi0 = phi + q * alpha;
           z0 = par(2) - cot * R * alpha;
           qpt = q * par(3);
-          vqpt = t.covariance()(9);
-          vcot = t.covariance()(20) / (sth * sth * sth * sth);
+          vqpt = cov(9);
+          vcot = cov(20) / (sth * sth * sth * sth);
         }
         auto h = helices[i];
         h.qOverPt() = qpt, h.cot() = cot, h.phi0() = phi0, h.z0() = z0, h.eta() = eta, h.varQOverPt() = vqpt;

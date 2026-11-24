@@ -67,6 +67,16 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                                     PSStripOut outPSStrip,
                                     uint32_t *extents,
                                     uint32_t *mismatches) const {
+        // the layers' extents reduced per block in shared memory first, then the block's changed words onto the global
+        // ones (min / max: the same extents); four global atomics per hit on the 4 x nLayers words serialised the kernel
+        constexpr uint32_t kMaxSharedLayers = 128;
+        const bool sharedExtents = nLayers <= kMaxSharedLayers;
+        auto &se = alpaka::declareSharedVar<uint32_t[4 * kMaxSharedLayers], __COUNTER__>(acc);
+        if (sharedExtents) {
+          for (uint32_t i : cms::alpakatools::independent_group_elements(acc, 4 * nLayers))
+            se[i] = (i & 1) ? kNoMax : kNoMin;
+          alpaka::syncBlockThreads(acc);
+        }
         for (uint32_t r : cms::alpakatools::uniform_elements(acc, nRows)) {
           const int devLayer = eoh.layer(r);
           // the last detset with firstRow <= r
@@ -141,11 +151,30 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
           out.yBeam(d) = rr * alpaka::math::sin(acc, phi);
           // the layer's extent: qbar (r of a barrel layer, z of a disc), q the other
           const float u = L.isDisc ? gz : rr, v = L.isDisc ? rr : gz;
-          uint32_t *e = extents + 4 * devLayer;
-          alpaka::atomicMin(acc, e + 0, orderedKey(u), alpaka::hierarchy::Blocks{});
-          alpaka::atomicMax(acc, e + 1, orderedKey(u), alpaka::hierarchy::Blocks{});
-          alpaka::atomicMin(acc, e + 2, orderedKey(v), alpaka::hierarchy::Blocks{});
-          alpaka::atomicMax(acc, e + 3, orderedKey(v), alpaka::hierarchy::Blocks{});
+          if (sharedExtents) {
+            uint32_t *e = se + 4 * devLayer;
+            alpaka::atomicMin(acc, e + 0, orderedKey(u), alpaka::hierarchy::Threads{});
+            alpaka::atomicMax(acc, e + 1, orderedKey(u), alpaka::hierarchy::Threads{});
+            alpaka::atomicMin(acc, e + 2, orderedKey(v), alpaka::hierarchy::Threads{});
+            alpaka::atomicMax(acc, e + 3, orderedKey(v), alpaka::hierarchy::Threads{});
+          } else {
+            uint32_t *e = extents + 4 * devLayer;
+            alpaka::atomicMin(acc, e + 0, orderedKey(u), alpaka::hierarchy::Blocks{});
+            alpaka::atomicMax(acc, e + 1, orderedKey(u), alpaka::hierarchy::Blocks{});
+            alpaka::atomicMin(acc, e + 2, orderedKey(v), alpaka::hierarchy::Blocks{});
+            alpaka::atomicMax(acc, e + 3, orderedKey(v), alpaka::hierarchy::Blocks{});
+          }
+        }
+        if (sharedExtents) {
+          alpaka::syncBlockThreads(acc);
+          for (uint32_t i : cms::alpakatools::independent_group_elements(acc, 4 * nLayers)) {
+            const uint32_t x = se[i];
+            if (i & 1) {
+              if (x != kNoMax)
+                alpaka::atomicMax(acc, extents + i, x, alpaka::hierarchy::Blocks{});
+            } else if (x != kNoMin)
+              alpaka::atomicMin(acc, extents + i, x, alpaka::hierarchy::Blocks{});
+          }
         }
       }
     };

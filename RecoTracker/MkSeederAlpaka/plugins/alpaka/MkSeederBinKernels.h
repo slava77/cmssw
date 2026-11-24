@@ -94,6 +94,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::bins {
         const uint32_t key = uint32_t(lo[p]);
         const int layer = key >> 24;
         out.phi(p) = in.phi(j), out.z(p) = in.z(j), out.r(p) = in.r(j), out.invR(p) = in.invR(j);
+        out.rzpi(p) = ::mkseeder::MkSeederHitRZPI{in.r(j), in.z(j), in.phi(j), in.invR(j)};
         out.xBeam(p) = in.xBeam(j), out.yBeam(p) = in.yBeam(j), out.clusterIndex(p) = in.clusterIndex(j);
         // the bin: q N-bin * n_phi_bins + phi N-bin (the phi M-bin >> 5: 16 - 11 bits)
         out.binIndex(p) = ((key >> 16) & 0xffu) * uint32_t(::mkseeder::kNPhiBins) + ((key & 0xffffu) >> (16 - 11));

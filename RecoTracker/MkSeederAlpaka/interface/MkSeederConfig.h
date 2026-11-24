@@ -122,6 +122,12 @@ namespace mkseeder {
     // ---- the cleaning of the quads and triplets
     int quadMinSharedHitsToDrop = 0;     // dedup (0: no quad cleaning)
     int innermostFirst = 0;              // dedup_inner
+    // the quads' cleaning in dense cores (0: off): dedup_mrg 1 / 2: the shared hits of two quads that are merged-cluster
+    // candidates (any mrg_tag bit / isStrongMergedCandidate; needs mrg_tag) count as one shared hit in total;
+    // dedup_hpt > 0: two quads whose chain-finder pTs are both >= dedup_hpt_pt (GeV) need dedup_hpt shared hits
+    int quadDedupMerged = 0;              // dedup_mrg
+    int quadDedupHighPt = 0;              // dedup_hpt
+    float quadDedupHighPtThreshold = 0;   // dedup_hpt_pt
     int tripletMinSharedHitsToDrop = 2;  // trip_clean_min
     int tripletVetoBySingleQuad = 0;     // trip_veto_quad: 1: a single kept quad must hold trip_clean_min hits
     // the triplet veto (off at 0): only a kept quad with a fake score below trip_veto_fk and
@@ -137,6 +143,11 @@ namespace mkseeder {
     // clf_lorentz, pixels: the classifier's expected cluster size x on the barrel pixel layers 2-4 gets this Lorentz
     // drift width added (pix_dsx features; 0: none, as the first 6L classifier was trained)
     float classifierLorentzSizeX = 0;
+    // clf_ext 1 (default): the classifier's fit features appended for the v5 model (MkSeederSeedFeaturesSoA.h kFwdPt ..
+    // kHitChi2MaxOT: the forward state, the perigee, their differences, the fits' chi2; one more forward and backward
+    // pass per final seed); 0: they stay kSeedFeatureNone (only for a model with the 49 inputs of v3, which does not
+    // read them: saves the passes)
+    int classifierExtendedFeatures = 1;
     float d0MaxOuterTrackerThird = 0;          // d0_max_ot, cm (> 0): stage c's d0 term on an outer-tracker position
     float tripletMlpCut = 0;                   // trip_dnn
     int tripletMlpRescueOuterTrackerHits = 0;  // trip_dnn_ext
@@ -145,6 +156,28 @@ namespace mkseeder {
     // ---- the stage-c triplet network (MkSeederStageCNet.h): its logit cuts per |eta| bin (0-0.8-1.6-2.4-3.2-); JSON
     // trip_net_c, absent: off
     std::array<float, 5> stageCNetCuts = kStageCNetCutsOff;
+
+    // ---- the pT cuts (each off at 0): a seed whose pT estimate at a step is below the cut is dropped there. The
+    // fitted-state cuts use the forward state (the state LST cuts on), pT + nsig sigma(pT) <= cut drops.
+    // pt_cut_c: stage c's triplets, the circle of the three hits (in the beam frame; on a GPU in the pass over a
+    // position's triplet queue before its stage d, as the stage-c network);
+    // pt_cut_d: stage d, the triplet helix's pT (the windows' pte): no quads and no triplet seed of the candidate; the
+    // helix is the circle of the triplet's three hits in the beam frame, the estimate of pt_cut_c, so the seeder
+    // applies max(pt_cut_c, pt_cut_d) where the triplet is made (stage c), which removes the same seeds earlier;
+    // pt_cut_fit (pt_cut_fit_nsig): the kept quads and triplets after their fit (the first duplicate cleaning's input);
+    // pt_cut_post (pt_cut_post_nsig): the post step's seeds after the refit (the second duplicate cleaning's input);
+    // sel_pt_lst (sel_pt_lst_nsig, sel_pt_lst_margin): the final seeds that LST's pLS acceptance (pT > ptCut - 2
+    // sigma(pT), hltInputLST ptCut 0.8) drops, pT + nsig sigma(pT) <= sel_pt_lst - margin: not selected (no pixel
+    // track, no device pixel seed), after the classifier's features (the other seeds' sharing features unchanged)
+    float tripletPtMin = 0;          // pt_cut_c, GeV
+    float quadPtMin = 0;             // pt_cut_d, GeV
+    float fitPtMin = 0;              // pt_cut_fit, GeV
+    float fitPtMinNSigma = 0;        // pt_cut_fit_nsig
+    float postPtMin = 0;             // pt_cut_post, GeV
+    float postPtMinNSigma = 0;       // pt_cut_post_nsig
+    float selectionPtMin = 0;        // sel_pt_lst, GeV
+    float selectionPtMinNSigma = 2;  // sel_pt_lst_nsig
+    float selectionPtMargin = 0;     // sel_pt_lst_margin, GeV
 
     // ---- the duplicate cleanings of the fitted seeds (the second one after the pixel fill)
     float dupMaxSigma = 0;            // dup_sig (> 0 required)
@@ -157,6 +190,10 @@ namespace mkseeder {
     float dupHighPtDPhi0 = 0.0008f;   // dup_hpt_dphi0
     float dupHighPtDPhi1 = 0.03f;     // dup_hpt_dphi1
     float dupHighPtDZ = 0.05f;        // dup_hpt_dz
+    // above dup_hpt_pt (0: off): the sigma of the q/pT and cot windows of the shared-hit pairs (instead of dup_sig);
+    // a shared-hit pair needs >= dup_hpt_shared shared hits that are not merged-cluster candidates (any mrg_tag bit)
+    float dupHighPtMaxSigma = 0;      // dup_hpt_sig
+    int dupHighPtMinSharedHits = 0;   // dup_hpt_shared
     int dupMergeMode = 0;             // dup_merge
     // optional (off by default): the merge's OT hits only when (bits of dup_merge_ot) 1: within
     // dup_merge_ot_sig sigma of the owner's circle and r-z line (the chain finder's OT confirmation sigmas), 2: a marked
@@ -173,6 +210,11 @@ namespace mkseeder {
     float dupNoShareMaxDZ = 0;                 // dup_ns_dz
     int dupNoShareMerge = 1;                   // dup_ns_merge
     float dupNoShareMaxResidual = 0;           // dup_ns_res, cm
+    // dup_inner: the duplicate cleanings' helix parameters (phi0, z0, q/pT, cot and their variances) of 1 (default)
+    // the backward fit's state at the seed's first hit taken to its closest approach to (0, 0) in xy (in the field at
+    // the first hit; the first cleaning runs the backward pass on its input for it), 0 the forward fit's state at the
+    // last hit swung to there in the constant field mkfit::Config::Bfield (the former parameters)
+    int dupInnerState = 1;
 
     // ---- the outer-tracker extension
     int extendIntoOuterTracker = 0;                       // ext_ot
@@ -192,6 +234,14 @@ namespace mkseeder {
     // path choice by the sum of (score - ext_path_bonus) over the added hits instead of the most hits first
     int extensionMinOuterTrackerHitsMarked = 0;  // ext_min_ot_mk
     float extensionPathBonus = 0;                // ext_path_bonus
+    // the extension at high pT (0: off): at a seed helix pT >= ext_hpt_pt the windows' a-terms ext_wx_hpt / ext_wy_hpt
+    // (cm, used when > 0) replace ext_wx[0] / ext_wy[0]; ext_amb 1: there, a seed extended with one hit per layer leaves a layer empty
+    // when its two best hits' scores differ by less than ext_amb_ds
+    float extensionHighPtThreshold = 0;   // ext_hpt_pt
+    float extensionWindowXHighPt = 0;     // ext_wx_hpt
+    float extensionWindowYHighPt = 0;     // ext_wy_hpt
+    int extensionAmbiguity = 0;           // ext_amb
+    float extensionAmbiguityDScore = 0.2f;  // ext_amb_ds
 
     // ---- the pixel fill
     int pixelFillMode = 0;         // pix_fill
@@ -222,6 +272,22 @@ namespace mkseeder {
     std::array<float, 6> fitPriorSigma = {1.0f, 1.0f, 1.0f, 1.0f, 0.03f, 0.03f};  // fit.prior_sigma
     float fitPriorScale = 1.0f;                                                   // fit.prior_scale
     float fitBeamlineErrorRescale = 100.f;                                        // fit.bl_err_rescale
+    // fit.bl_first: 1 (default) the beam-line state (the backward fit's state) stays on the first hit's module plane,
+    // where the pixel track's perigee (the TSCBL in the field at the first hit) starts; 0 (the former chain) it is
+    // carried onto the last hit's plane in the field at the first hit and the perigee is taken back from there in the
+    // field at the last hit: a round trip in two field values that shifts dxy by about (dB/B) q r_last^2 / (2 R)
+    int fitBeamlineAtFirstHit = 1;
+    // the outlier removal after the post step's refit (off at refit_out_pt 0): a kept seed with >= 5 hits, a forward
+    // pT >= refit_out_pt (GeV) and a chi2 > refit_out_chi2 loses its hit with the largest chi2 contribution (the chi2
+    // without the hit subtracted from the seed's) when that exceeds refit_out_chi2 (a pixel hit only with >= 4 pixel
+    // hits), and is refit; at most refit_out_n hits per seed
+    float refitOutlierPtMin = 0;     // refit_out_pt
+    float refitOutlierChi2 = 25.f;   // refit_out_chi2
+    int refitOutlierMaxHits = 2;     // refit_out_n
+    // lps_mid_field: 1 the outer-tracker seeds' state at the last pixel hit (lastPixelStates, LST's
+    // stateAtLastPixelHit) is propagated from the last hit in the field at the chord's midpoint; 0 (default) in the
+    // field at the last hit, as the AnalyticalPropagator of the host LSTInputProducer
+    int lastPixelStateMidField = 0;
 
     // ---- the PS-module confirmation of the OT1-3 P hits (each off at 0)
     PSMarkParameters psMark;          // ps_mark, ps_pt, ps_d0, ps_w0, ps_hl, ps_dv, ps_cnt_pt, ps_mrg_n

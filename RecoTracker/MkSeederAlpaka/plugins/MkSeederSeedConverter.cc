@@ -1,6 +1,7 @@
 // MkSeederSeedConverter: the final seeds of MkSeederProducer (its event products, on the host) as mkFit's seeds,
 // mkFit's seeds of the seeder: the seeds with their quality, labelled by their position, and the same seeds with
-// their state at the beam line ("beamline": the seed's own where the beam-line fit did not work). Not needed by the
+// their beam-line state ("beamline": the backward fit's state on the first hit's plane, MkSeederSeedsSoA.h; the seed's
+// own where the beam-line fit did not work). Not needed by the
 // HLT menu (the seed classifier and the pixel tracks read the seeder's products); for validation and the mkFit seeds'
 // consumers.
 
@@ -164,7 +165,9 @@ void MkSeederSeedConverter::produce(edm::StreamID, edm::Event &iEvent, edm::Even
         blStates.emplace_back(i, tile->state(j, true));
       quality.push_back({seedQuality.score(i), seedQuality.fakeScore(i), seedQuality.nAmbiguous(i)});
     }
-    // the beam-line copy: the state at the beam line (if its fit worked, else the seed's)
+    // the beam-line copy: the beam-line state (if its fit worked, else the seed's). With MkSeederConfig
+    // fitBeamlineAtFirstHit (the default) that state is on the plane of the seed's FIRST hit, not its last: a consumer
+    // that makes a TrajectorySeed of this copy must place the state on hit 0's module (validation only)
     blSeeds = seeds;
     for (const auto &[i, state] : blStates)
       blSeeds[i].setState(state);
