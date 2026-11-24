@@ -475,6 +475,70 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::clean {
     return false;
   }
 
+  // A GPU: the compacted rounds. Round 0 tests every item and appends the ones it leaves undecided to a list (its length
+  // = the round's undecided counter); round k > 0 tests only the list of round k - 1 and writes its own (two lists in
+  // turn), so the warps of the later rounds hold undecided items only (the plain rounds above test every item in every
+  // round, with few active lanes per warp). The decisions are the same: an item's state is fixed by the better-ranked
+  // items' final states, and the completion (KernelCleanCompleteCompact) decides what the last round left.
+  struct CleanRoundLists {
+    uint32_t *list[2];
+  };
+  template <bool kQuads>
+  class KernelCleanRoundCompact {
+  public:
+    template <typename TAcc>
+    ALPAKA_FN_ACC void operator()(const TAcc &acc, CleanState v, CleanRoundLists lists, int round) const {
+      uint32_t *const undecided = kQuads ? v.counters->undecidedAfterQuadRound : v.counters->undecidedAfterTripletRound;
+      const uint32_t nQ = v.counters->nQuads;
+      const uint32_t n = *v.count < v.cap ? *v.count : v.cap;
+      auto step = [&](uint32_t r) {
+        if constexpr (kQuads)
+          return v.items.state(r) == 0 && quadStep(acc, v, r);
+        else
+          return v.items.state(r) == 0 && tripletStep(acc, v, r, nQ);
+      };
+      uint32_t *out = lists.list[round & 1];
+      if (round == 0) {
+        const uint32_t first = kQuads ? 0u : nQ, last = kQuads ? std::min(nQ, v.cap) : n;
+        for (uint32_t i : cms::alpakatools::uniform_elements(acc, last > first ? last - first : 0u)) {
+          const uint32_t r = first + i;
+          if (step(r))
+            out[alpaka::atomicAdd(acc, &undecided[0], 1u, alpaka::hierarchy::Blocks{})] = r;
+        }
+        return;
+      }
+      const uint32_t m = undecided[round - 1];
+      const uint32_t *in = lists.list[(round - 1) & 1];
+      for (uint32_t i : cms::alpakatools::uniform_elements(acc, m)) {
+        const uint32_t r = in[i];
+        if (step(r))
+          out[alpaka::atomicAdd(acc, &undecided[round], 1u, alpaka::hierarchy::Blocks{})] = r;
+      }
+    }
+  };
+
+  // after the compacted rounds (one block): the passes over the last round's list
+  template <bool kQuads>
+  class KernelCleanCompleteCompact {
+  public:
+    template <typename TAcc>
+    ALPAKA_FN_ACC void operator()(const TAcc &acc, CleanState v, CleanRoundLists lists, int rounds) const {
+      uint32_t *const undecided = kQuads ? v.counters->undecidedAfterQuadRound : v.counters->undecidedAfterTripletRound;
+      const uint32_t m = undecided[rounds - 1];
+      if (m == 0)
+        return;
+      const uint32_t nQ = v.counters->nQuads;
+      const uint32_t *in = lists.list[(rounds - 1) & 1];
+      completeInOneBlock(acc, 0u, m, [&](uint32_t i) {
+        const uint32_t r = in[i];
+        if constexpr (kQuads)
+          return v.items.state(r) == 0 && quadStep(acc, v, r);
+        else
+          return v.items.state(r) == 0 && tripletStep(acc, v, r, nQ);
+      });
+    }
+  };
+
   // one round of the triplet veto
   class KernelCleanTripletsRound {
   public:
