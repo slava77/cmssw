@@ -4,8 +4,8 @@
 // The chain finder's kernels on the CPU backends (included by MkSeederKernels.h, after the helpers): one thread runs
 // the whole grid there (MkSeederDevice.dev.cc launches one block), so the GPU's splits and passes only cost time.
 // These paths keep the GPU kernels' arithmetic expression by expression and push in the same order; the differences
-// (per-stage details are at the functions): stage c has one item per candidate instead of kRows items, and the misses
-// are forwarded in the same loop; stages b, c and d test the cuts with a loose AVX2 prefilter before the exact test.
+// (per-stage details are at the functions): stage c forwards the misses in the same loop; stages b, c and d test the
+// cuts with a loose AVX2 prefilter before the exact test.
 // Only the serial and TBB backends instantiate them (kCpuAcc), and the GPU kernels are unchanged.
 
 #include <bit>
@@ -1632,7 +1632,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
           s.act = 0;
           if (!O_act[jj])
             continue;
-          // all the rows of the GPU's kRows items, in their order
+          // the whole window, as the GPU's item
 #ifdef MKSEEDER_CPU_AVX2
           s.qc = {(uint32_t)B_qb[jj], (uint32_t)B_qe[jj]};
           if (!(s.qc.first < s.qc.last))
