@@ -1779,12 +1779,35 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
 
   // ---- stage c's misses at position p, forwarded on their own line (blockPush), a block of candidates at a time; with
   // trip_net_c (filterPosition >= 0) also the stage-c network's pass over the next position's triplets
-  // (stageCNetFilterQueue)
+  // (stageCNetFilterQueue). A GPU: the by-value arguments are copied once per block into shared memory
+  // (blockCopyOfArgument) and read from there: the functions called take them by reference, so nvcc would otherwise copy
+  // them (~1.5 kB) to every thread's stack at each launch (local-memory stores of ~1.7 GB per PU200 event; cf. the CUDA C++
+  // Best Practices Guide, "Local memory"). The same arithmetic.
   class KernelExtendToTripletsMiss {
   public:
     template <typename TAcc>
-    ALPAKA_FN_ACC void operator()(
-        const TAcc &acc, ChainFinderInputs finder, Queues candidateQueues, int p, int filterPosition, int spare) const {
+    ALPAKA_FN_ACC void operator()(const TAcc &acc,
+                                  ChainFinderInputs finderArgument,
+                                  Queues candidateQueuesArgument,
+                                  int p,
+                                  int filterPosition,
+                                  int spare) const {
+      run(acc,
+          blockCopyOfArgument(acc, finderArgument),
+          blockCopyOfArgument(acc, candidateQueuesArgument),
+          p,
+          filterPosition,
+          spare);
+    }
+
+  private:
+    template <typename TAcc>
+    ALPAKA_FN_ACC ALPAKA_FN_INLINE static void run(const TAcc &acc,
+                                                   const ChainFinderInputs &finder,
+                                                   const Queues &candidateQueues,
+                                                   int p,
+                                                   int filterPosition,
+                                                   int spare) {
       const MkSeederChainParameters &chainParameters = finder.chain;
       const int n = chainParameters.nPositions;
       const uint32_t nc = std::min(candidateQueues.queues.count(q2(finder, p)),
