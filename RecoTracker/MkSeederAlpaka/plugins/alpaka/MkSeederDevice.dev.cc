@@ -143,8 +143,13 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     // (candidate, hit) pairs (KernelScanQuadWindows), 512k = 4 MB
     constexpr uint32_t kPieceCapacity = kGpu ? 262144 : 0, kPairCapacity = kGpu ? 524288 : 0;
     auto pieceBuffer = make_device_buffer<uint32_t[]>(queue, 2 + 2 * (kPieceCapacity + kPairCapacity));
-    const mkseeder::WorkPieces pieces{pieceBuffer.data(), kPieceCapacity},
-        quadPieces{pieceBuffer.data() + 1 + 2 * kPieceCapacity, kPairCapacity};
+    // the stage-b pieces' windows (WorkPieces::window; a GPU)
+    auto pieceWindowBuffer = make_device_buffer<uint32_t[]>(
+        queue, std::max<uint32_t>(1u, mkseeder::WorkPieces::kWindowWords * kPieceCapacity));
+    mkseeder::WorkPieces pieces{pieceBuffer.data(), kPieceCapacity};
+    if constexpr (kGpu)
+      pieces.window = pieceWindowBuffer.data();
+    const mkseeder::WorkPieces quadPieces{pieceBuffer.data() + 1 + 2 * kPieceCapacity, kPairCapacity};
     for (int sd = 0; sd < 2; ++sd) {
       // each side starts with empty queues and the whole pool
       memsetColumn(queue, Q.queues.count().data(), nq, 0);
