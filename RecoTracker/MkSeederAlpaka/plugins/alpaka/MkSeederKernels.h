@@ -219,8 +219,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
   template <typename TAcc>
   ALPAKA_FN_ACC inline int nextCrossedPosition(
       const TAcc &acc, const ChainFinderInputs &finder, int p, float z0, float c, int allow, int &st) {
-    return nextCrossedPositionG(
-        acc, finder, [&](int q) { return finder.chainPositions[q]; }, p, z0, c, allow, st);
+    return nextCrossedPositionG(acc, finder, [&](int q) { return finder.chainPositions[q]; }, p, z0, c, allow, st);
   }
 
   // A GPU block's packed copy of the chain positions in shared memory, for the routing (state(), nextCrossedPosition():
@@ -243,7 +242,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
   constexpr int kMaxSharedChainPositions = 32;
   // all threads of the block call it (it syncs them); nullptr: more positions than the table holds (then the SoA)
   template <typename TAcc>
-  ALPAKA_FN_ACC inline const PackedChainPosition *blockChainPositions(const TAcc &acc, const ChainFinderInputs &finder) {
+  ALPAKA_FN_ACC inline const PackedChainPosition *blockChainPositions(const TAcc &acc,
+                                                                      const ChainFinderInputs &finder) {
     auto &s = alpaka::declareSharedVar<PackedChainPosition[kMaxSharedChainPositions], __COUNTER__>(acc);
     const int n = finder.chain.nPositions;
     if (n > kMaxSharedChainPositions)
@@ -1034,9 +1034,21 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
   }
 
   // ---- stage b
+  // A GPU: the doublets that pass doubletCuts() are gathered per block (work item, hit of B) in shared memory and then
+  // tested (testHitB: holes, gap map, shape, routing) by all threads of the block together, instead of by the item's
+  // thread alone (the testHitB part is most of the kernel and ran on few lanes of a warp); the candidates are pushed per
+  // block (blockPush). The same doublets and tests; only the order of the pushes changes. Work compaction to restore
+  // SIMD efficiency: cf. Aila & Laine, HPG 2009 (doi:10.1145/1572769.1572792); Billeter et al., HPG 2009
+  // (doi:10.1145/1572769.1572795).
+  struct StageBGather {
+    uint32_t *w, *kb, *count;
+    uint32_t cap;
+  };
   class KernelFindStartDoublets {
   public:
     static constexpr uint32_t kItemHits = 64, kPieceHits = 256;
+    // a GPU: the doublets gathered per block (more: the item's thread tests them itself)
+    static constexpr uint32_t kGatherCap = 2048;
     static_assert(kPieceHits % 32 == 0);
     template <typename TAcc>
     ALPAKA_FN_ACC void operator()(const TAcc &acc,
@@ -1051,12 +1063,42 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
       bool ml = false;
       if constexpr (kSerialAcc<TAcc>)
         ml = candidateQueues.hasLines && router.use32;
-      for (uint32_t w : cms::alpakatools::uniform_elements(acc, (uint32_t)finder.chainEvent.nWorkItems))
-        workItem(acc, finder, candidateQueues, router, ml, w, 0u, kItemHits, 1u, &pieces);
+      if constexpr (kGpuAcc<TAcc>) {
+        auto &gw = alpaka::declareSharedVar<uint32_t[kGatherCap], __COUNTER__>(acc);
+        auto &gk = alpaka::declareSharedVar<uint32_t[kGatherCap], __COUNTER__>(acc);
+        auto &gn = alpaka::declareSharedVar<uint32_t, __COUNTER__>(acc);
+        if (cms::alpakatools::once_per_block(acc))
+          gn = 0;
+        alpaka::syncBlockThreads(acc);
+        const StageBGather g{gw, gk, &gn, kGatherCap};
+        for (uint32_t w : cms::alpakatools::uniform_elements(acc, (uint32_t)finder.chainEvent.nWorkItems))
+          workItem(acc, finder, candidateQueues, router, ml, w, 0u, kItemHits, 1u, &pieces, &g);
+        alpaka::syncBlockThreads(acc);
+        const uint32_t n = gn < kGatherCap ? gn : kGatherCap;
+        const uint32_t t = alpaka::getIdx<alpaka::Block, alpaka::Threads>(acc)[0u];
+        const uint32_t nth = alpaka::getWorkDiv<alpaka::Block, alpaka::Threads>(acc)[0u];
+        // the gathered doublets tested by all threads, their candidates pushed per block (one atomicAdd per (block,
+        // queue) instead of one per candidate on the queue's count)
+        for (uint32_t i0 = 0; i0 < n; i0 += nth) {
+          const uint32_t i = i0 + t;
+          Candidate c{};
+          int nq = -1;
+          if (i < n)
+            workItem(
+                acc, finder, candidateQueues, router, ml, gw[i], 0u, 0u, 1u, nullptr, nullptr, int(gk[i]), &c, &nq);
+          blockPush(acc, candidateQueues, finder.chain.nPositions, q2(finder, 0), nq, c);
+        }
+      } else {
+        for (uint32_t w : cms::alpakatools::uniform_elements(acc, (uint32_t)finder.chainEvent.nWorkItems))
+          workItem(acc, finder, candidateQueues, router, ml, w, 0u, kItemHits, 1u, &pieces);
+      }
     }
     // work item w (the a hit of a start pair): its window on B, then its doublets. A GPU scans the window's hits
     // hitLo, hitLo + hitStep, ... < hitHi in the bin runs' order; with pieces != nullptr (0, kItemHits, 1) it puts the rest of
     // the window onto the piece list. A CPU backend scans the whole window.
+    // A GPU, with gather: the item appends the window's doublets that pass doubletCuts() to the block's list (when it is
+    // full: tests them itself); with onlyKb >= 0: only the test of the gathered doublet (w, hit onlyKb of B), its
+    // candidate returned in outC / outNq (nq < 0: none) for the block's push.
     template <typename TAcc>
     ALPAKA_FN_ACC ALPAKA_FN_INLINE static void workItem(const TAcc &acc,
                                                         const ChainFinderInputs &finder,
@@ -1067,7 +1109,11 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                                                         uint32_t hitLo,
                                                         uint32_t hitHi,
                                                         uint32_t hitStep,
-                                                        const WorkPieces *pieces) {
+                                                        const WorkPieces *pieces,
+                                                        const StageBGather *gather = nullptr,
+                                                        int onlyKb = -1,
+                                                        Candidate *outC = nullptr,
+                                                        int *outNq = nullptr) {
       const MkSeederChainParameters &chainParameters = finder.chain;
       {
         // the start pair of this work item: the last with a0 <= w
@@ -1104,65 +1150,6 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
         const double zlo_d = finder.chainEvent.beamSpotZ - zvw, zhi_d = finder.chainEvent.beamSpotZ + zvw;
         const float zvLow = zOuter ? finder.chainEvent.zVertexLowOuter : finder.chainEvent.zVertexLow,
                     zvHigh = zOuter ? finder.chainEvent.zVertexHighOuter : finder.chainEvent.zVertexHigh;
-        auto b_window = [&](double ra, double rb) {
-          const double Rmin = chainParameters.startPtMin / kNominalPtPerRadiusD;
-          return (rb - ra) / (2 * Rmin) + chainParameters.startD0Max * (1 / ra - 1 / rb);
-        };
-        const double rbmax = Bg.isDisc() ? B.qHi() : B.qbarHi();
-        const double w_ab = b_window(ra_d, rbmax) + chainParameters.doubletMargin;
-        double bq_lo, bq_hi;
-        if (!Bg.isDisc()) {
-          double zz[4];
-          int nz = 0;
-          const double rbs[2] = {B.qbarLo(), B.qbarHi()}, z0s[2] = {zlo_d, zhi_d};
-          for (int i = 0; i < 2; ++i)
-            for (int j = 0; j < 2; ++j)
-              zz[nz++] = za_d + (za_d - z0s[j]) * (rbs[i] - ra_d) / ra_d;
-          bq_lo = std::min(std::min(zz[0], zz[1]), std::min(zz[2], zz[3]));
-          bq_hi = std::max(std::max(zz[0], zz[1]), std::max(zz[2], zz[3]));
-        } else {
-          const double s = (B.qbarLo() + B.qbarHi()) > 0 ? 1 : -1;
-          const double za = s * za_d, zb0 = std::min(s * B.qbarLo(), s * B.qbarHi()),
-                       zb1 = std::max(s * B.qbarLo(), s * B.qbarHi());
-          const double z0min = std::min(s * zlo_d, s * zhi_d), z0max = std::max(s * zlo_d, s * zhi_d);
-          if (za - z0min <= 0)
-            return;
-          bq_lo = ra_d + ra_d * (zb0 - za) / (za - z0min);
-          bq_hi = za - z0max > 0 ? ra_d + ra_d * (zb1 - za) / (za - z0max) : B.qHi();
-        }
-        if (bq_hi < B.qLo() || bq_lo > B.qHi())
-          return;
-        BinRange fp = phiBinRangeAroundDouble(acc, Bg, pa_d, w_ab), fq = qBinRangePaddedDouble(acc, Bg, bq_lo, bq_hi);
-        // the q range the start pair's cot range allows on B
-        const float ulo = startPair.cotMin(), uhi = startPair.cotMax();
-        const bool cot_q = Bg.isDisc() ? (ulo > 0 || uhi < 0) : (ulo > -1e29f && uhi < 1e29f);
-        if (cot_q) {
-          float qlo, qhi;
-          if (!Bg.isDisc()) {
-            const float d0 = B.qbarLo() - raf, d1 = B.qbarHi() - raf;
-            const float e0 = ulo * d0, e1 = ulo * d1, e2 = uhi * d0, e3 = uhi * d1;
-            qlo = zaf + std::min(std::min(e0, e1), std::min(e2, e3));
-            qhi = zaf + std::max(std::max(e0, e1), std::max(e2, e3));
-          } else {
-            const float i0 = 1.0f / ulo, i1 = 1.0f / uhi, d0 = B.qbarLo() - zaf, d1 = B.qbarHi() - zaf;
-            const float e0 = i0 * d0, e1 = i0 * d1, e2 = i1 * d0, e3 = i1 * d1;
-            qlo = raf + std::min(std::min(e0, e1), std::min(e2, e3));
-            qhi = raf + std::max(std::max(e0, e1), std::max(e2, e3));
-          }
-          const BinRange nq = qBinRangePaddedDouble(acc, Bg, qlo - 0.01f, qhi + 0.01f);
-          fq.first = std::max(fq.first, nq.first), fq.last = std::min(fq.last, nq.last);
-          if (fq.first >= fq.last)
-            return;
-          if (Bg.isDisc() && qhi + 0.01f < B.qHi())
-            fp = phiBinRangeAroundDouble(acc, Bg, pa_d, b_window(ra_d, qhi + 0.01f) + chainParameters.doubletMargin);
-        }
-        // the q bins of B to scan: fq; with zv_outer_cotmin (zOuterCot) only the bins that can hold a doublet with z0 in
-        // the narrow zv range or one with |cot| >= zcot (testHitB rejects the other doublets with z0 outside the narrow
-        // range): up to 3 ranges in q order, so the same hits in the same order as the scan of fq
-        BinRange qrs[3] = {fq, {0, 0}, {0, 0}};
-        int nqr = 1;
-        if (zOuterCot)
-          nqr = steepOrNarrowBins(acc, finder, B, Bg, fq, raf, zaf, zcot, qrs);
         const float inva = 1.0f / raf, side = chainParameters.side;
         const int g_lid = startPair.gapLayer();
         const int shA = shapeOfPosition(finder, startPair.positionA()),
@@ -1341,9 +1328,78 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
             c.positions[0] = startPair.positionA(), c.positions[1] = startPair.positionB(), c.positions[2] = 0;
             c.holes = holes, c.innerHoles = inner, c.stage = st;
             c.score = 0;
+            if (outC) {  // a gathered doublet: the caller pushes it (blockPush)
+              *outC = c, *outNq = nq;
+              return;
+            }
             push(acc, candidateQueues, q2(finder, nq), c);
           }  // block of testHitB
         };  // testHitB
+        // a gathered doublet only needs testHitB, not the window
+        if (onlyKb >= 0) {
+          testHitB(uint32_t(onlyKb), nullptr);
+          return;
+        }
+        // the window on B
+        auto b_window = [&](double ra, double rb) {
+          const double Rmin = chainParameters.startPtMin / kNominalPtPerRadiusD;
+          return (rb - ra) / (2 * Rmin) + chainParameters.startD0Max * (1 / ra - 1 / rb);
+        };
+        const double rbmax = Bg.isDisc() ? B.qHi() : B.qbarHi();
+        const double w_ab = b_window(ra_d, rbmax) + chainParameters.doubletMargin;
+        double bq_lo, bq_hi;
+        if (!Bg.isDisc()) {
+          double zz[4];
+          int nz = 0;
+          const double rbs[2] = {B.qbarLo(), B.qbarHi()}, z0s[2] = {zlo_d, zhi_d};
+          for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 2; ++j)
+              zz[nz++] = za_d + (za_d - z0s[j]) * (rbs[i] - ra_d) / ra_d;
+          bq_lo = std::min(std::min(zz[0], zz[1]), std::min(zz[2], zz[3]));
+          bq_hi = std::max(std::max(zz[0], zz[1]), std::max(zz[2], zz[3]));
+        } else {
+          const double s = (B.qbarLo() + B.qbarHi()) > 0 ? 1 : -1;
+          const double za = s * za_d, zb0 = std::min(s * B.qbarLo(), s * B.qbarHi()),
+                       zb1 = std::max(s * B.qbarLo(), s * B.qbarHi());
+          const double z0min = std::min(s * zlo_d, s * zhi_d), z0max = std::max(s * zlo_d, s * zhi_d);
+          if (za - z0min <= 0)
+            return;
+          bq_lo = ra_d + ra_d * (zb0 - za) / (za - z0min);
+          bq_hi = za - z0max > 0 ? ra_d + ra_d * (zb1 - za) / (za - z0max) : B.qHi();
+        }
+        if (bq_hi < B.qLo() || bq_lo > B.qHi())
+          return;
+        BinRange fp = phiBinRangeAroundDouble(acc, Bg, pa_d, w_ab), fq = qBinRangePaddedDouble(acc, Bg, bq_lo, bq_hi);
+        // the q range the start pair's cot range allows on B
+        const float ulo = startPair.cotMin(), uhi = startPair.cotMax();
+        const bool cot_q = Bg.isDisc() ? (ulo > 0 || uhi < 0) : (ulo > -1e29f && uhi < 1e29f);
+        if (cot_q) {
+          float qlo, qhi;
+          if (!Bg.isDisc()) {
+            const float d0 = B.qbarLo() - raf, d1 = B.qbarHi() - raf;
+            const float e0 = ulo * d0, e1 = ulo * d1, e2 = uhi * d0, e3 = uhi * d1;
+            qlo = zaf + std::min(std::min(e0, e1), std::min(e2, e3));
+            qhi = zaf + std::max(std::max(e0, e1), std::max(e2, e3));
+          } else {
+            const float i0 = 1.0f / ulo, i1 = 1.0f / uhi, d0 = B.qbarLo() - zaf, d1 = B.qbarHi() - zaf;
+            const float e0 = i0 * d0, e1 = i0 * d1, e2 = i1 * d0, e3 = i1 * d1;
+            qlo = raf + std::min(std::min(e0, e1), std::min(e2, e3));
+            qhi = raf + std::max(std::max(e0, e1), std::max(e2, e3));
+          }
+          const BinRange nq = qBinRangePaddedDouble(acc, Bg, qlo - 0.01f, qhi + 0.01f);
+          fq.first = std::max(fq.first, nq.first), fq.last = std::min(fq.last, nq.last);
+          if (fq.first >= fq.last)
+            return;
+          if (Bg.isDisc() && qhi + 0.01f < B.qHi())
+            fp = phiBinRangeAroundDouble(acc, Bg, pa_d, b_window(ra_d, qhi + 0.01f) + chainParameters.doubletMargin);
+        }
+        // the q bins of B to scan: fq; with zv_outer_cotmin (zOuterCot) only the bins that can hold a doublet with z0 in
+        // the narrow zv range or one with |cot| >= zcot (testHitB rejects the other doublets with z0 outside the narrow
+        // range): up to 3 ranges in q order, so the same hits in the same order as the scan of fq
+        BinRange qrs[3] = {fq, {0, 0}, {0, 0}};
+        int nqr = 1;
+        if (zOuterCot)
+          nqr = steepOrNarrowBins(acc, finder, B, Bg, fq, raf, zaf, zcot, qrs);
         if constexpr (kCpuAcc<TAcc>) {
           cpu::ScanStart scan(
               finder, B, raf, paf, zaf, inva, chainParameters, startPair.cotMin(), startPair.cotMax(), zOuter, g_lid);
@@ -1358,8 +1414,20 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
             uint32_t o = 0;
             for (int r = 0; r < nqr; ++r)
               forEachBinRun(finder, B, fp, qrs[r], [&](uint32_t b, uint32_t e) {
-                for (; f < l && f < o + (e - b); f += step)
-                  testHitB(b + (f - o), nullptr);
+                for (; f < l && f < o + (e - b); f += step) {
+                  const uint32_t kb = b + (f - o);
+                  if (gather) {
+                    float dr, dp, cot;
+                    if (!doubletCuts(kb, dr, dp, cot))
+                      continue;
+                    const uint32_t gi = alpaka::atomicAdd(acc, gather->count, 1u, alpaka::hierarchy::Threads{});
+                    if (gi < gather->cap) {
+                      gather->w[gi] = w, gather->kb[gi] = kb;
+                      continue;
+                    }
+                  }
+                  testHitB(kb, nullptr);
+                }
                 o += e - b;
               });
             return o;
