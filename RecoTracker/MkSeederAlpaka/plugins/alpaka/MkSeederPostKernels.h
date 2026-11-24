@@ -1251,13 +1251,16 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
       const SeedHitAccessor H{&v, &pv};
       const uint32_t nl = pv.nPixelLayersWithHits;
       for (uint32_t t : cms::alpakatools::uniform_elements(acc, n * nl)) {
-        const uint32_t i = t / nl, j = t % nl;
+        // layer-major items: consecutive threads take consecutive seeds on the same layer (seeds of similar direction
+        // cross the same layers: fewer divergent early returns than with a seed's layers on consecutive threads); the
+        // output row of (seed i, layer j) is i * nl + j
+        const uint32_t i = t % n, j = t / n;
         FillCandidate c;
         c.bestHit = -1, c.secondBestHit = -1;
         const FillPreparation &F = preps.prep(i);
         if (F.hasWork)
           findFillCandidates(acc, v, pv, H, F, pv.layers.pixelLayerWithHits(j), c);
-        cands.candidate(t) = c;
+        cands.candidate(i * nl + j) = c;
       }
     }
   };
