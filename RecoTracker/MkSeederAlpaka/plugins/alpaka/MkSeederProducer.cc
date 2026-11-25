@@ -1086,7 +1086,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
     C.highPtMaxSigma2 = c.dupHighPtMaxSigma * c.dupHighPtMaxSigma;
     C.highPtShared = c.mergedTagMode > 0 ? c.dupHighPtMinSharedHits : 0;
     C.manySharedMin = c.dupManySharedMinHits, C.manySharedEta = c.dupManySharedMinAbsEta;
-    C.manySharedDz = c.dupManySharedDZ;
+    C.manySharedDz = std::max(c.dupManySharedDZ, c.dupMaxDZ);
+    const float mshSig = std::max(c.dupManySharedMaxSigma, c.dupMaxSigma);
+    C.manySharedMaxSigma2 = mshSig * mshSig, C.manySharedDphi = std::max(c.dupManySharedDPhi, c.dupMaxDPhi);
     C.deta = c.dupNoShareMaxDEta, C.noShareEta = c.dupNoShareMinAbsEta;
     const float nsSig = c.dupNoShareMaxSigma > 0 ? c.dupNoShareMaxSigma : c.dupMaxSigma;
     C.noShareMaxSigma2 = nsSig * nsSig, C.noShareDphi = c.dupNoShareMaxDPhi > 0 ? c.dupNoShareMaxDPhi : c.dupMaxDPhi;

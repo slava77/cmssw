@@ -72,7 +72,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     // dup_msh_n / dup_msh_eta / dup_msh_dz: a shared-hit pair with >= manySharedMin (> 0) shared hits and a larger |eta|
     // >= manySharedEta has the z0 window manySharedDz (below highPtThreshold)
     int manySharedMin;
-    float manySharedEta, manySharedDz;
+    // and the q/pT, cot sigma^2 and phi0 window (dup_msh_sig, dup_msh_dphi; at least dup_sig, dup_dphi, dup_dz)
+    float manySharedEta, manySharedDz, manySharedMaxSigma2, manySharedDphi;
     // the merge's OT hits (dup_merge_ot bits for this pass, 0: all; MkSeederConfig.h)
     int mergeOT;
     float mergeOTSigma2, mergeOTMaxScore, psCurvatureSigma, psCurvatureResolution;

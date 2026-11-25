@@ -200,6 +200,8 @@ namespace mkseeder {
     int dupManySharedMinHits = 0;     // dup_msh_n
     float dupManySharedMinAbsEta = 0; // dup_msh_eta
     float dupManySharedDZ = 1.0f;     // dup_msh_dz, cm
+    float dupManySharedMaxSigma = 0;  // dup_msh_sig: their q/pT and cot window in sigma (0: dup_sig)
+    float dupManySharedDPhi = 0;      // dup_msh_dphi: their phi0 window (0: dup_dphi)
     int dupMergeMode = 0;             // dup_merge
     // optional (off by default): the merge's OT hits only when (bits of dup_merge_ot) 1: within
     // dup_merge_ot_sig sigma of the owner's circle and r-z line (the chain finder's OT confirmation sigmas), 2: a marked
