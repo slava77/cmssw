@@ -7,11 +7,11 @@ import FWCore.ParameterSet.Config as cms
 hltMkFitSeederSeedsClassifiedDevice = cms.EDProducer("MkSeederSeedClassifier@alpaka",
     seeds = cms.InputTag("hltMkFitSeederSeedsMkFitDevice"),
     forest = cms.ESInputTag("", ""),
-    zFold = cms.bool(True),  # the model (v5) is trained on z-folded features
+    zFold = cms.bool(True),  # the model (v6) is trained on z-folded features
     threshold = cms.double(0.2),
     thresholdAbsEtaEdges = cms.vdouble(1.7, 2.4, 3.2),
-    thresholdsVsAbsEta = cms.vdouble(0.443, 0.413, 0.55, 0.65),
-    thresholdTriplets = cms.double(0.065),
+    thresholdsVsAbsEta = cms.vdouble(0.43, 0.445, 0.525, 0.6575),
+    thresholdTriplets = cms.double(0.0675),
     alpaka = cms.untracked.PSet(
         backend = cms.untracked.string('')
     )

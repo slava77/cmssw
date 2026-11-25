@@ -3,7 +3,7 @@ import FWCore.ParameterSet.Config as cms
 # the trees of the mkFit seeder's seed classifier (hltMkFitSeederSeedsClassifiedDevice)
 def _addMkSeederForestESProducer(process):
     process.hltMkSeederForestESProducer = cms.ESProducer("MkSeederForestESProducer@alpaka",
-        model = cms.FileInPath('RecoTracker/MkFit/data/mkfit-phase2-seed-classifier-6l-v5-n100.json'),
+        model = cms.FileInPath('RecoTracker/MkFit/data/mkfit-phase2-seed-classifier-6l-v6-n100.json'),
         appendToDataLabel = cms.string('')
     )
 
