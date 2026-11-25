@@ -194,6 +194,12 @@ namespace mkseeder {
     // a shared-hit pair needs >= dup_hpt_shared shared hits that are not merged-cluster candidates (any mrg_tag bit)
     float dupHighPtMaxSigma = 0;      // dup_hpt_sig
     int dupHighPtMinSharedHits = 0;   // dup_hpt_shared
+    // a shared-hit pair with >= dup_msh_n shared hits (0: off) whose larger |eta| is >= dup_msh_eta: the z0 window is
+    // dup_msh_dz instead of dup_dz (forward seeds of one particle from different start layers share most of their hits
+    // after the pixel fill, but their z0 differ by more than dup_dz at |eta| > 3; not above dup_hpt_pt)
+    int dupManySharedMinHits = 0;     // dup_msh_n
+    float dupManySharedMinAbsEta = 0; // dup_msh_eta
+    float dupManySharedDZ = 1.0f;     // dup_msh_dz, cm
     int dupMergeMode = 0;             // dup_merge
     // optional (off by default): the merge's OT hits only when (bits of dup_merge_ot) 1: within
     // dup_merge_ot_sig sigma of the owner's circle and r-z line (the chain finder's OT confirmation sigmas), 2: a marked

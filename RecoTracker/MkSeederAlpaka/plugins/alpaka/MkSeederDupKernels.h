@@ -83,6 +83,30 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::dup {
     }
     return compatW(acc, a, b, C.maxSigma2, C.dphi, C.dz);
   }
+  // dup_msh: the z0 window of a shared-hit pair (a, b) with nShared shared hits (below the high-pT threshold)
+  template <typename TAcc>
+  ALPAKA_FN_ACC inline bool manyShared(const TAcc &acc,
+                                       const DupParameters &C,
+                                       const SeedHelixParameters &a,
+                                       const SeedHelixParameters &b,
+                                       int nShared) {
+    return C.manySharedMin > 0 && nShared >= C.manySharedMin &&
+           std::max(alpaka::math::abs(acc, a.eta), alpaka::math::abs(acc, b.eta)) >= C.manySharedEta &&
+           !(C.highPtThreshold > 0 && maxPt(acc, a, b) > C.highPtThreshold);
+  }
+  // compat() with the dup_msh z0 window for nShared shared hits; nShared < 0: the widest window of any count (the
+  // blocking test before the shared hits are counted)
+  template <typename TAcc>
+  ALPAKA_FN_ACC inline bool compatShared(const TAcc &acc,
+                                         const DupParameters &C,
+                                         const SeedHelixParameters &a,
+                                         const SeedHelixParameters &b,
+                                         int nShared) {
+    if (C.manySharedMin > 0 && C.manySharedDz > C.dz &&
+        manyShared(acc, C, a, b, nShared < 0 ? C.manySharedMin : nShared))
+      return compatW(acc, a, b, C.maxSigma2, C.dphi, C.manySharedDz);
+    return compat(acc, C, a, b);
+  }
   template <typename TAcc>
   ALPAKA_FN_ACC inline bool compatNs(const TAcc &acc,
                                      const DupParameters &C,
@@ -377,7 +401,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::dup {
         const uint32_t j = v.seeds.seedOfRank(r2);
         const uint8_t s2 = v.seeds.state(j);
         if (s2 == 0) {
-          if (compat(acc, C, a, loadHelix(v.seedHelices, j))) {
+          if (compatShared(acc, C, a, loadHelix(v.seedHelices, j), -1)) {
             blocked = true;
             break;
           }
@@ -412,7 +436,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::dup {
       if (C.highPtShared > 0 && C.highPtThreshold > 0 && maxPt(acc, a, b) > C.highPtThreshold &&
           sharedNotMerged < C.highPtShared)
         return;
-      drop = compat(acc, C, a, b);
+      drop = compatShared(acc, C, a, b, shared);
       if (drop)
         own = int(j);
     };
