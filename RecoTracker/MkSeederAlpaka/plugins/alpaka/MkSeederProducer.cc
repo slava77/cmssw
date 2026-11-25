@@ -1,3 +1,4 @@
+#include <cassert>
 #include <algorithm>
 #include <cstdlib>
 #include <cmath>
@@ -69,6 +70,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
         minCandidates_{iConfig.getParameter<unsigned int>("minCandidates")},
         minQuads_{iConfig.getParameter<unsigned int>("minQuads")},
         sharingMinHits_{iConfig.getParameter<int>("nsShareMinHits")} {
+    useArena_ = iConfig.getParameter<bool>("useArena");
+    arena_.setInitialBytes(std::size_t(iConfig.getParameter<unsigned int>("arenaInitialMB")) << 20);
     if (const auto &eoh = iConfig.getParameter<edm::InputTag>("eventOfHits"); !eoh.label().empty()) {
       eventOfHitsToken_ = consumes(eoh);
       fromEventOfHits_ = true;
@@ -127,6 +130,12 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
         ->setComment(
             "The classifier's features: seeds with fewer hits do not count in the other seeds' sharing "
             "features; 0: all count");
+    desc.add("useArena", true)
+        ->setComment(
+            "The per-event device buffers from one buffer per stream module, reused event after event (false: from "
+            "the caching allocator, which keeps a power-of-two block of every size a stream ever needed)");
+    desc.add("arenaInitialMB", 96U)->setComment("The size of the stream's arena at the first event, in MiB (it grows to "
+                                                 "the largest event's need)");
     desc.add("produceLastPixelStates", false)
         ->setComment(
             "Also put 'lastPixelStates' (MkSeederSeedPixelStatesSoA): per final seed whose last hit is an "
@@ -303,6 +312,10 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
     const ::mkseeder::MkSeederBeamSpot mbs = beamSpot_;
 
     auto &queue = iEvent.queue();
+    // the event's per-event device buffers from the stream's arena (useArena = false: the caching allocator)
+    if (useArena_)
+      arena_.beginEvent(queue);
+    ArenaScope arenaScope(useArena_ ? &arena_ : nullptr);
     if (nLayers > mkseeder::kMaxLayerIds)
       throw cms::Exception("Configuration") << "MkSeederProducer: " << nLayers << " layers > kMaxLayerIds";
     // the binned layers' hits, their bin starts, the OT1-3 P hits (the layers with a covariance)
@@ -704,7 +717,16 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
       for (uint32_t c = 0; c < no; ++c)
         osz[c] = oclu[c].size();
       nPixelClusters_ = nc, nOTClusters_ = no;
-      clusters_.emplace(cms::alpakatools::moveToDeviceAsync(queue, std::move(clustersHost)));
+      // in the arena (the host collection kept until the event's end: produce() runs after the copy)
+      clusters_.emplace(queue, nPixRows, nOTRows);
+      {
+        const size_t cb = alpaka::getExtentProduct(clustersHost.buffer());
+        assert(cb == clusters_->bytes());
+        auto dst = cms::alpakatools::make_device_view(alpaka::getDev(queue), clusters_->data(), cb);
+        auto src = cms::alpakatools::make_host_view(clustersHost.buffer().data(), cb);
+        alpaka::memcpy(queue, dst, src);
+      }
+      clustersHost_.emplace(std::move(clustersHost));
       fieldAtOrigin_ = iSetup.getData(magneticFieldToken_).inTesla(GlobalPoint(0, 0, 0)).z();
       // the hits' tags of the binning: the pixel hits' merged-cluster candidates, the OT1-3 P hits' PS marks
       mkseeder::HitTagInputs tags;
@@ -728,14 +750,14 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
       if constexpr (kGpu) {
         // the cluster-order hits copied into the binning's allocation, with the sort's scratch (released after it)
         const auto sortRows = mkseeder::GlobalRadixSort::scratchRows(nTot);
-        PortableCollection<::mkseeder::MkSeederBinningSoA> binning(queue,
-                                                                   int32_t(nTot),
-                                                                   int32_t(nCov),
-                                                                   int32_t(nPSStrip),
-                                                                   int32_t(nPSStarts),
-                                                                   sortRows[0],
-                                                                   sortRows[1],
-                                                                   sortRows[2]);
+        ScratchCollection<::mkseeder::MkSeederBinningSoA> binning(queue,
+                                                                  int32_t(nTot),
+                                                                  int32_t(nCov),
+                                                                  int32_t(nPSStrip),
+                                                                  int32_t(nPSStarts),
+                                                                  sortRows[0],
+                                                                  sortRows[1],
+                                                                  sortRows[2]);
         auto view = binning.view();
         if (deviceFill) {
           // made here from the device EventOfHits' rows (the layers' extents widened in the event's tables)
@@ -767,7 +789,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
         } else {
           const size_t inputBytes = alpaka::getExtentProduct(unbinnedHost->buffer());
           alpaka::memcpy(queue,
-                         cms::alpakatools::make_device_view(alpaka::getDev(queue), binning.buffer().data(), inputBytes),
+                         cms::alpakatools::make_device_view(alpaka::getDev(queue), binning.data(), inputBytes),
                          cms::alpakatools::make_host_view(unbinnedHost->buffer().data(), inputBytes));
         }
         mkseeder::GlobalRadixSort sort(view.keys0(), view.keys1(), view.counts(), nTot);
@@ -816,8 +838,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
         C.dedup = c.quadMinSharedHitsToDrop, C.dedupInner = c.innermostFirst;
         C.dedupMerged = c.mergedTagMode > 0 ? c.quadDedupMerged : 0;
         C.dedupHighPt = c.quadDedupHighPt, C.dedupHighPtThreshold = c.quadDedupHighPtThreshold;
-        C.nSharedHitWalk = std::clamp(
-            5 - (C.dedupHighPt > 0 ? std::min(C.dedup, C.dedupHighPt) : c.quadMinSharedHitsToDrop), 1, 4),
+        C.nSharedHitWalk =
+            std::clamp(5 - (C.dedupHighPt > 0 ? std::min(C.dedup, C.dedupHighPt) : c.quadMinSharedHitsToDrop), 1, 4),
         C.tripCleanMin = c.tripletMinSharedHitsToDrop;
         C.tripletVetoMaxQuadFakeScore = c.tripletVetoMaxQuadFakeScore;
         C.tripletVetoMaxTripletScore = c.tripletVetoMaxTripletScore;
@@ -974,7 +996,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
   }  // MkSeederProducer::acquire()
 
   void MkSeederProducer::releaseEvent() {
-    eventHits_.reset(), eventTables_.reset(), clusters_.reset(), cpuCache_.reset();
+    eventHits_.reset(), eventTables_.reset(), clusters_.reset(), cpuCache_.reset(), clustersHost_.reset();
     hitMismatches_.reset(), hitMismatchesHost_.reset();
     finderCounters_.reset(), finderCountersHost_.reset();
     keptSeeds_.reset(), cleanCounters_.reset(), cleanCountersHost_.reset();
@@ -1013,6 +1035,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
   // MkSeederPixelTrackProducer, MkSeederSeedConverter) needs them.
   void MkSeederProducer::produce(device::Event &iEvent, device::EventSetup const &iSetup) {
     auto &queue = iEvent.queue();
+    ArenaScope arenaScope(useArena_ ? &arena_ : nullptr);
     // the device fill's check: every row of a binned layer in a detset of its layer
     if (hitMismatchesHost_) {
       const uint32_t mismatches = *hitMismatchesHost_->data();
@@ -1047,6 +1070,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
     // queue's work is done, if a host module needs them)
     produceSeeds(iEvent, cleanCountersHost_->value());
     releaseEvent();
+    if (useArena_) {
+      arena_.endEvent(queue);
+    }
   }
 
   mkseeder::DupInputs MkSeederProducer::dupInputs(int pass) const {
@@ -1131,10 +1157,11 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
       mkseeder::extendAndFillSeeds(queue, finderInputs_[0], pv, fv, SeedHitsView(probe->view()), SeedStatesView{}, nP);
     }
     // the kept seeds' fits and helices; not the fits of the probe items that the probe dropped (never read)
-    std::optional<cms::alpakatools::device_buffer<Device, uint32_t[]>> fitSkip;
+    std::optional<ScratchBuffer<uint32_t>> fitSkip;
     if (probe) {
-      fitSkip.emplace(cms::alpakatools::make_device_buffer<uint32_t[]>(queue, nK));
-      alpaka::memset(queue, *fitSkip, 0);
+      fitSkip.emplace(queue, nK);
+      auto skipView = cms::alpakatools::make_device_view<uint32_t>(alpaka::getDev(queue), fitSkip->data(), nK);
+      alpaka::memset(queue, skipView, 0);
       mkseeder::markDroppedProbes(
           queue, SeedHitsConstView(probe->const_view()), &cleanCounters_->data()->nProbes, nP, fitSkip->data());
     }
@@ -1155,7 +1182,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
                                  fitInputs_.parameters.bField,
                                  dupInner);
     // the first duplicate cleaning: the post step's input (nK rows, its count on the device) with its quality
-    std::optional<mkseeder::MkSeederSeedsDeviceCollection> postSeeds;
+    std::optional<ScratchCollection<::mkseeder::MkSeederSeedsSoA>> postSeeds;
     postSeeds.emplace(queue, int32_t(nK), int32_t(nK), int32_t(nK), 1, 1);
     mkseeder::MkSeederDupCountersDeviceObject dupCounters(queue);
     dupCounters.zeroInitialise(queue);

@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "DataFormats/Portable/interface/alpaka/PortableCollection.h"
+#include "RecoTracker/MkSeederAlpaka/interface/alpaka/MkSeederArena.h"
 #include "RecoTracker/MkSeederAlpaka/interface/MkSeederCandidatesSoA.h"
 
 #include "MkSeederDeviceTypes.h"
@@ -93,8 +94,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
 }  // namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder
 
 namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
-  using MkSeederCandidatePoolDeviceCollection = PortableCollection<::mkseeder::MkSeederCandidatePoolSoA>;
-  using MkSeederQueueTablesDeviceCollection = PortableCollection<::mkseeder::MkSeederQueueTablesSoA>;
+  using MkSeederCandidatePoolDeviceCollection = ScratchCollection<::mkseeder::MkSeederCandidatePoolSoA>;
+  using MkSeederQueueTablesDeviceCollection = ScratchCollection<::mkseeder::MkSeederQueueTablesSoA>;
 }  // namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder
 
 #endif

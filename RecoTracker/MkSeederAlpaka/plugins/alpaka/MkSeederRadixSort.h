@@ -20,6 +20,7 @@
 #include <type_traits>
 
 #include "DataFormats/Portable/interface/alpaka/PortableCollection.h"
+#include "RecoTracker/MkSeederAlpaka/interface/alpaka/MkSeederArena.h"
 #include "DataFormats/SoATemplate/interface/SoABlocks.h"
 #include "DataFormats/SoATemplate/interface/SoALayout.h"
 #include "HeterogeneousCore/AlpakaInterface/interface/config.h"
@@ -85,7 +86,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
       return cms::alpakatools::divide_up_by(std::max(capacity, 1u), kRadixTile);
     }
     uint32_t capacity_;
-    std::optional<PortableCollection<::mkseeder::MkSeederSortScratchSoA>> owned_;
+    std::optional<ScratchCollection<::mkseeder::MkSeederSortScratchSoA>> owned_;
     KeysView keys0_, keys1_;
     CountsView counts_;
   };

@@ -2,6 +2,7 @@
 #define RecoTracker_MkSeederAlpaka_plugins_alpaka_MkSeederProducer_h
 
 #include <array>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -117,9 +118,14 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
     // the event's data on the device (acquire()): the hits in bin order and the bin starts; the layers' hit ranges,
     // the gap rays and the start pairs' work items; the clusters (the classifier's cluster features, the cluster
     // index -> hit maps of the cleanings); the CPU backends' caches
+    // the stream's arena of the event's per-event device buffers (MkSeederArena.h); useArena = false: the caching
+    // allocator
+    mkseeder::Arena arena_;
+    bool useArena_ = true;
     std::optional<mkseeder::MkSeederEventHitsDeviceCollection> eventHits_;
     std::optional<mkseeder::MkSeederEventTablesDeviceCollection> eventTables_;
     std::optional<mkseeder::MkSeederClustersDeviceCollection> clusters_;
+    std::optional<::mkseeder::MkSeederClustersHostCollection> clustersHost_;
     std::optional<mkseeder::MkSeederCpuCacheDeviceCollection> cpuCache_;
     uint32_t nPixelClusters_ = 0, nOTClusters_ = 0;
     double fieldAtOrigin_ = 0;

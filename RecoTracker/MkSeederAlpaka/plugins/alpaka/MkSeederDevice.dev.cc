@@ -113,7 +113,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
       return ::mkseeder::MkSeederCandidatePoolSoA::computeDataSize(std::array<int32_t, 2>{
           int32_t(chunks * kCandidateChunkSize), int32_t(kSerial ? chunks * kCandidateChunkSize : 1)});
     };
-    if constexpr (kGpu) {
+    if (kGpu && !Arena::current()) {
       // the caching allocator hands out a power of two: the chunks that fill it (the largest count in that bin)
       size_t bin = 256;
       while (bin < poolBytes(poolChunks))
@@ -166,9 +166,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     // a GPU: the piece list of stage b (KernelFindStartDoublets), 256k (work item, piece) pairs = 2 MB, and stage d's
     // (candidate, hit) pairs (KernelScanQuadWindows), 512k = 4 MB
     constexpr uint32_t kPieceCapacity = kGpu ? 262144 : 0, kPairCapacity = kGpu ? 524288 : 0;
-    auto pieceBuffer = make_device_buffer<uint32_t[]>(queue, 2 + 2 * (kPieceCapacity + kPairCapacity));
+    ScratchBuffer<uint32_t> pieceBuffer(queue, 2 + 2 * (kPieceCapacity + kPairCapacity));
     // the stage-b pieces' windows (WorkPieces::window; a GPU)
-    auto pieceWindowBuffer = make_device_buffer<uint32_t[]>(
+    ScratchBuffer<uint32_t> pieceWindowBuffer(
         queue, std::max<uint32_t>(1u, mkseeder::WorkPieces::kWindowWords * kPieceCapacity));
     mkseeder::WorkPieces pieces{pieceBuffer.data(), kPieceCapacity};
     if constexpr (kGpu)
@@ -188,7 +188,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
       auto used = make_device_view<uint32_t>(dev, &counters->chunksUsed[sd], 1);
       alpaka::memcpy(queue, used, make_device_view<const uint32_t>(dev, &counters->nextFreshChunk, 1));
     }
-    return alpaka::getExtentProduct(pool.buffer());
+    return pool.bytes();
   }
 
   void extendAndFillSeeds(Queue &queue,
@@ -206,10 +206,10 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     constexpr bool kGpu = !std::is_same_v<Device, alpaka::DevCpu>;
     const bool fill = kGpu && post.nPixelLayersWithHits > 0;
     // the scratch: the input hits (the refits' fallback), the fill's per seed and per seed and layer steps
-    PortableCollection<MkSeederPostScratchSoA> scratch(queue,
-                                                       int32_t(fit.refitEnabled ? n : 1),
-                                                       int32_t(kGpu ? n : 1),
-                                                       int32_t(fill ? n * uint32_t(post.nPixelLayersWithHits) : 1));
+    ScratchCollection<MkSeederPostScratchSoA> scratch(queue,
+                                                      int32_t(fit.refitEnabled ? n : 1),
+                                                      int32_t(kGpu ? n : 1),
+                                                      int32_t(fill ? n * uint32_t(post.nPixelLayersWithHits) : 1));
     const mkseeder::SeedHitListView backup(scratch.view().hitsBackup());
     const mkseeder::FillPrepsView preps(scratch.view().preps());
     const mkseeder::FillCandidatesView cands(scratch.view().fillCandidates());
@@ -478,9 +478,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     // in the caching allocator's bin of minBytes (a power of two) when it fits there: more than half of it
     const size_t bytes = ::mkseeder::MkSeederSortCleanScratchSoA::computeDataSize(rows);
     const size_t bin = allocatorBin(minBytes);
-    if (kGpu && bytes <= bin / 2)
+    if (kGpu && !Arena::current() && bytes <= bin / 2)
       rows[7] = int32_t(bin / 2 - bytes + 1 + kPaddingSlack);
-    PortableCollection<::mkseeder::MkSeederSortCleanScratchSoA> scratch(queue, rows);
+    ScratchCollection<::mkseeder::MkSeederSortCleanScratchSoA> scratch(queue, rows);
     auto sv = scratch.view();
     GlobalRadixSort sort(sv.keys0(), sv.keys1(), sv.counts(), capacity);
     // the quads stay where they are: the cleaning reads them in the sorted order through their rows

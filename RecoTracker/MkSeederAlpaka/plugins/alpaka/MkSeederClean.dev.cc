@@ -120,7 +120,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
       // previous round's list on a small grid (kCompactRoundBlocks: 64 measured best of 16 - 4096)
       constexpr uint32_t kCompactRoundBlocks = 64;
       const auto wr = make_workdiv<Acc1D>(std::min(divide_up_by(cap, 128u), kCompactRoundBlocks), 128u);
-      auto listBuffer = make_device_buffer<uint32_t[]>(queue, 2 * size_t(cap));
+      ScratchBuffer<uint32_t> listBuffer(queue, 2 * size_t(cap));
       const CleanRoundLists rl{{listBuffer.data(), listBuffer.data() + cap}};
       if (v.parameters.dedup > 0) {
         const int nr = std::max(v.parameters.nQuadRounds, 1);
@@ -162,19 +162,19 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     const uint32_t nB = v.nBins;
     // the state: per input and per seed (nK + 1 rows: the scans' totals), the seeds' hits, helices, merged hits and
     // refits (nK rows), the lists per hit, per no-share bin and per owner seed
-    PortableCollection<::mkseeder::MkSeederDupScratchSoA> scratch(queue,
-                                                                  int32_t(nK + 1),
-                                                                  int32_t(nK + 1),
-                                                                  int32_t(nK),
-                                                                  int32_t(nK),
-                                                                  int32_t(nK),
-                                                                  int32_t(nK),
-                                                                  int32_t(nTot + 1),
-                                                                  int32_t(kSeedHitSlots * nK),
-                                                                  int32_t(nB + 1),
-                                                                  int32_t(nK),
-                                                                  int32_t(nK + 1),
-                                                                  int32_t(nK));
+    ScratchCollection<::mkseeder::MkSeederDupScratchSoA> scratch(queue,
+                                                                 int32_t(nK + 1),
+                                                                 int32_t(nK + 1),
+                                                                 int32_t(nK),
+                                                                 int32_t(nK),
+                                                                 int32_t(nK),
+                                                                 int32_t(nK),
+                                                                 int32_t(nTot + 1),
+                                                                 int32_t(kSeedHitSlots * nK),
+                                                                 int32_t(nB + 1),
+                                                                 int32_t(nK),
+                                                                 int32_t(nK + 1),
+                                                                 int32_t(nK));
     GlobalRadixSort sort(queue, nK);
     auto sv = scratch.view();
     v.inputs = DupInputsView(sv.inputs()), v.seeds = DupSeedsView(sv.seeds());
@@ -271,7 +271,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     if (v.cap == 0)
       return;
     // per hit the seeds on it: nTot + 1 offsets, up to ::mkseeder::kMaxSeedHits per seed
-    PortableCollection<::mkseeder::MkSeederShareScratchSoA> scratch(
+    ScratchCollection<::mkseeder::MkSeederShareScratchSoA> scratch(
         queue, int32_t(v.nTot + 1), int32_t(size_t(::mkseeder::kMaxSeedHits) * v.cap));
     const auto lists = listsView(scratch.view().hitSeedOffsets(), scratch.view().hitSeeds());
     v.hitSeeds = zeroLists(queue, lists);
