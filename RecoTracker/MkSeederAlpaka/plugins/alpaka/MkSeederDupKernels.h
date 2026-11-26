@@ -106,6 +106,18 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::dup {
       return compatW(acc, a, b, C.manySharedMaxSigma2, C.manySharedDphi, C.manySharedDz);
     return compat(acc, C, a, b);
   }
+  // dup_hpt_relax: the standard windows may apply to a high-pT pair (above dup_hpt_pt, below dup_hpt_relax_ptmax);
+  // below dup_hpt_pt the pair keeps its windows (the standard ones or the dup_msh ones)
+  template <typename TAcc>
+  ALPAKA_FN_ACC inline bool relaxable(const TAcc &acc,
+                                      const DupParameters &C,
+                                      const SeedHelixParameters &a,
+                                      const SeedHelixParameters &b) {
+    if (C.highPtRelaxShared <= 0 || C.highPtThreshold <= 0)
+      return false;
+    const float pt = maxPt(acc, a, b);
+    return pt > C.highPtThreshold && (C.highPtRelaxMaxPt <= 0 || pt < C.highPtRelaxMaxPt);
+  }
   template <typename TAcc>
   ALPAKA_FN_ACC inline bool compatNs(const TAcc &acc,
                                      const DupParameters &C,
@@ -400,7 +412,11 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::dup {
         const uint32_t j = v.seeds.seedOfRank(r2);
         const uint8_t s2 = v.seeds.state(j);
         if (s2 == 0) {
-          if (compatShared(acc, C, a, loadHelix(v.seedHelices, j), -1)) {
+          // dup_hpt_relax: j may drop i with the standard windows (decided by the shared-hit count below), so i
+          // waits for it within those too
+          const SeedHelixParameters hj = loadHelix(v.seedHelices, j);
+          if (compatShared(acc, C, a, hj, -1) ||
+              (relaxable(acc, C, a, hj) && compatW(acc, a, hj, C.maxSigma2, C.dphi, C.dz))) {
             blocked = true;
             break;
           }
@@ -435,7 +451,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder::dup {
       if (C.highPtShared > 0 && C.highPtThreshold > 0 && maxPt(acc, a, b) > C.highPtThreshold &&
           sharedNotMerged < C.highPtShared)
         return;
-      drop = compatShared(acc, C, a, b, shared);
+      // dup_hpt_relax: enough shared hits that are not merged-cluster candidates: the standard windows
+      const bool relax = relaxable(acc, C, a, b) && sharedNotMerged >= C.highPtRelaxShared;
+      drop = relax ? compatW(acc, a, b, C.maxSigma2, C.dphi, C.dz) : compatShared(acc, C, a, b, shared);
       if (drop)
         own = int(j);
     };

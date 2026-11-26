@@ -134,8 +134,10 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
         ->setComment(
             "The per-event device buffers from one buffer per stream module, reused event after event (false: from "
             "the caching allocator, which keeps a power-of-two block of every size a stream ever needed)");
-    desc.add("arenaInitialMB", 96U)->setComment("The size of the stream's arena at the first event, in MiB (it grows to "
-                                                 "the largest event's need)");
+    desc.add("arenaInitialMB", 96U)
+        ->setComment(
+            "The size of the stream's arena at the first event, in MiB (it grows to "
+            "the largest event's need)");
     desc.add("produceLastPixelStates", false)
         ->setComment(
             "Also put 'lastPixelStates' (MkSeederSeedPixelStatesSoA): per final seed whose last hit is an "
@@ -1089,6 +1091,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
     C.manySharedDz = std::max(c.dupManySharedDZ, c.dupMaxDZ);
     const float mshSig = std::max(c.dupManySharedMaxSigma, c.dupMaxSigma);
     C.manySharedMaxSigma2 = mshSig * mshSig, C.manySharedDphi = std::max(c.dupManySharedDPhi, c.dupMaxDPhi);
+    C.highPtRelaxShared = c.dupHighPtThreshold > 0 ? c.dupHighPtRelaxSharedHits : 0;
+    C.highPtRelaxMaxPt = c.dupHighPtRelaxMaxPt;
     C.deta = c.dupNoShareMaxDEta, C.noShareEta = c.dupNoShareMinAbsEta;
     const float nsSig = c.dupNoShareMaxSigma > 0 ? c.dupNoShareMaxSigma : c.dupMaxSigma;
     C.noShareMaxSigma2 = nsSig * nsSig, C.noShareDphi = c.dupNoShareMaxDPhi > 0 ? c.dupNoShareMaxDPhi : c.dupMaxDPhi;

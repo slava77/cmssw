@@ -74,6 +74,10 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     int manySharedMin;
     // and the q/pT, cot sigma^2 and phi0 window (dup_msh_sig, dup_msh_dphi; at least dup_sig, dup_dphi, dup_dz)
     float manySharedEta, manySharedDz, manySharedMaxSigma2, manySharedDphi;
+    // above highPtThreshold: a pair with >= highPtRelaxShared shared hits that are not merged-cluster candidates takes
+    // the standard windows (dup_hpt_relax; 0: off)
+    int highPtRelaxShared;
+    float highPtRelaxMaxPt;  // dup_hpt_relax_ptmax (0: no limit)
     // the merge's OT hits (dup_merge_ot bits for this pass, 0: all; MkSeederConfig.h)
     int mergeOT;
     float mergeOTSigma2, mergeOTMaxScore, psCurvatureSigma, psCurvatureResolution;

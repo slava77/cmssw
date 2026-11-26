@@ -167,6 +167,8 @@ namespace mkseeder {
       read(j, "dup_msh_dz", c.dupManySharedDZ);
       read(j, "dup_msh_sig", c.dupManySharedMaxSigma);
       read(j, "dup_msh_dphi", c.dupManySharedDPhi);
+      read(j, "dup_hpt_relax", c.dupHighPtRelaxSharedHits);
+      read(j, "dup_hpt_relax_ptmax", c.dupHighPtRelaxMaxPt);
       read(j, "dup_merge", c.dupMergeMode);
       read(j, "dup_merge_ot", c.dupMergeOuterTracker);
       read(j, "dup_merge_ot_sig", c.dupMergeOuterTrackerSigma);

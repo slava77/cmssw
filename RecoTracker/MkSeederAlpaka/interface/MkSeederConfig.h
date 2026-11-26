@@ -120,14 +120,14 @@ namespace mkseeder {
     float tripletMaxAbsCot = 0.f;  // trip_cot_hi
 
     // ---- the cleaning of the quads and triplets
-    int quadMinSharedHitsToDrop = 0;     // dedup (0: no quad cleaning)
-    int innermostFirst = 0;              // dedup_inner
+    int quadMinSharedHitsToDrop = 0;  // dedup (0: no quad cleaning)
+    int innermostFirst = 0;           // dedup_inner
     // the quads' cleaning in dense cores (0: off): dedup_mrg 1 / 2: the shared hits of two quads that are merged-cluster
     // candidates (any mrg_tag bit / isStrongMergedCandidate; needs mrg_tag) count as one shared hit in total;
     // dedup_hpt > 0: two quads whose chain-finder pTs are both >= dedup_hpt_pt (GeV) need dedup_hpt shared hits
-    int quadDedupMerged = 0;              // dedup_mrg
-    int quadDedupHighPt = 0;              // dedup_hpt
-    float quadDedupHighPtThreshold = 0;   // dedup_hpt_pt
+    int quadDedupMerged = 0;             // dedup_mrg
+    int quadDedupHighPt = 0;             // dedup_hpt
+    float quadDedupHighPtThreshold = 0;  // dedup_hpt_pt
     int tripletMinSharedHitsToDrop = 2;  // trip_clean_min
     int tripletVetoBySingleQuad = 0;     // trip_veto_quad: 1: a single kept quad must hold trip_clean_min hits
     // the triplet veto (off at 0): only a kept quad with a fake score below trip_veto_fk and
@@ -192,17 +192,22 @@ namespace mkseeder {
     float dupHighPtDZ = 0.05f;        // dup_hpt_dz
     // above dup_hpt_pt (0: off): the sigma of the q/pT and cot windows of the shared-hit pairs (instead of dup_sig);
     // a shared-hit pair needs >= dup_hpt_shared shared hits that are not merged-cluster candidates (any mrg_tag bit)
-    float dupHighPtMaxSigma = 0;      // dup_hpt_sig
-    int dupHighPtMinSharedHits = 0;   // dup_hpt_shared
+    float dupHighPtMaxSigma = 0;     // dup_hpt_sig
+    int dupHighPtMinSharedHits = 0;  // dup_hpt_shared
     // a shared-hit pair with >= dup_msh_n shared hits (0: off) whose larger |eta| is >= dup_msh_eta: the z0 window is
     // dup_msh_dz instead of dup_dz (forward seeds of one particle from different start layers share most of their hits
     // after the pixel fill, but their z0 differ by more than dup_dz at |eta| > 3; not above dup_hpt_pt)
-    int dupManySharedMinHits = 0;     // dup_msh_n
-    float dupManySharedMinAbsEta = 0; // dup_msh_eta
-    float dupManySharedDZ = 1.0f;     // dup_msh_dz, cm
-    float dupManySharedMaxSigma = 0;  // dup_msh_sig: their q/pT and cot window in sigma (0: dup_sig)
-    float dupManySharedDPhi = 0;      // dup_msh_dphi: their phi0 window (0: dup_dphi)
-    int dupMergeMode = 0;             // dup_merge
+    int dupManySharedMinHits = 0;      // dup_msh_n
+    float dupManySharedMinAbsEta = 0;  // dup_msh_eta
+    float dupManySharedDZ = 1.0f;      // dup_msh_dz, cm
+    float dupManySharedMaxSigma = 0;   // dup_msh_sig: their q/pT and cot window in sigma (0: dup_sig)
+    float dupManySharedDPhi = 0;       // dup_msh_dphi: their phi0 window (0: dup_dphi)
+    // dup_hpt_relax (0: off): a high-pT shared-hit pair with >= dup_hpt_relax shared hits that are not merged-cluster
+    // candidates takes the standard windows (dup_sig, dup_dphi, dup_dz) instead of the high-pT ones: the same
+    // particle's seeds from different layer sets share several hits but differ by more than dup_hpt_dz in z0 (forward)
+    int dupHighPtRelaxSharedHits = 0;  // dup_hpt_relax
+    float dupHighPtRelaxMaxPt = 0;     // dup_hpt_relax_ptmax, GeV (0: no limit): dup_hpt_relax only below it
+    int dupMergeMode = 0;              // dup_merge
     // optional (off by default): the merge's OT hits only when (bits of dup_merge_ot) 1: within
     // dup_merge_ot_sig sigma of the owner's circle and r-z line (the chain finder's OT confirmation sigmas), 2: a marked
     // OT1-3 P hit with a q/pT estimate compatible with the owner's (ps_curv), 4: the removed seed's score is at most
@@ -245,10 +250,10 @@ namespace mkseeder {
     // the extension at high pT (0: off): at a seed helix pT >= ext_hpt_pt the windows' a-terms ext_wx_hpt / ext_wy_hpt
     // (cm, used when > 0) replace ext_wx[0] / ext_wy[0]; ext_amb 1: there, a seed extended with one hit per layer leaves a layer empty
     // when its two best hits' scores differ by less than ext_amb_ds
-    float extensionHighPtThreshold = 0;   // ext_hpt_pt
-    float extensionWindowXHighPt = 0;     // ext_wx_hpt
-    float extensionWindowYHighPt = 0;     // ext_wy_hpt
-    int extensionAmbiguity = 0;           // ext_amb
+    float extensionHighPtThreshold = 0;     // ext_hpt_pt
+    float extensionWindowXHighPt = 0;       // ext_wx_hpt
+    float extensionWindowYHighPt = 0;       // ext_wy_hpt
+    int extensionAmbiguity = 0;             // ext_amb
     float extensionAmbiguityDScore = 0.2f;  // ext_amb_ds
 
     // ---- the pixel fill
@@ -289,9 +294,9 @@ namespace mkseeder {
     // pT >= refit_out_pt (GeV) and a chi2 > refit_out_chi2 loses its hit with the largest chi2 contribution (the chi2
     // without the hit subtracted from the seed's) when that exceeds refit_out_chi2 (a pixel hit only with >= 4 pixel
     // hits), and is refit; at most refit_out_n hits per seed
-    float refitOutlierPtMin = 0;     // refit_out_pt
-    float refitOutlierChi2 = 25.f;   // refit_out_chi2
-    int refitOutlierMaxHits = 2;     // refit_out_n
+    float refitOutlierPtMin = 0;    // refit_out_pt
+    float refitOutlierChi2 = 25.f;  // refit_out_chi2
+    int refitOutlierMaxHits = 2;    // refit_out_n
     // lps_mid_field: 1 the outer-tracker seeds' state at the last pixel hit (lastPixelStates, LST's
     // stateAtLastPixelHit) is propagated from the last hit in the field at the chord's midpoint; 0 (default) in the
     // field at the last hit, as the AnalyticalPropagator of the host LSTInputProducer
