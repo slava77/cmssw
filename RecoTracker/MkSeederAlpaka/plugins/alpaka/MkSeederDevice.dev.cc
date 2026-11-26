@@ -57,22 +57,33 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
         if (binnedLayerIds[p] < 0)
           continue;
         alpaka::exec<Acc1D>(queue, wq, KernelExtendToTriplets{}, view, queues, p);
-        // on a CPU backend, KernelExtendToTriplets forwards the misses itself (MkSeederKernelsCpu.h)
-        if constexpr (!std::is_same_v<Device, alpaka::DevCpu>)
+        // on a CPU backend, KernelExtendToTriplets forwards the misses itself (MkSeederKernelsCpu.h); a GPU counts them
+        // and reserves their slots, then writes them (count-scan-scatter, on the same grid)
+        if constexpr (!std::is_same_v<Device, alpaka::DevCpu>) {
           alpaka::exec<Acc1D>(queue, wq, KernelExtendToTripletsMiss{}, view, queues, p, nextFiltered(p), spare);
-        if (std::is_same_v<Device, alpaka::DevCpu> || !KernelExtendToQuads::splitAt(binnedLayerIds[p])) {
+          alpaka::exec<Acc1D>(queue, wq, KernelScatterMisses{}, view, queues, p);
+        }
+        // a GPU: stage d's OT confirmations after it in KernelConfirmQuads (a light grid), then the forwarding of the
+        // candidates (a light kernel striding over the triplets: 128 blocks were faster than 1024 or 256)
+        [[maybe_unused]] const auto wc = make_workdiv<Acc1D>(64u, kThreads), wf = make_workdiv<Acc1D>(128u, kThreads);
+        if constexpr (std::is_same_v<Device, alpaka::DevCpu>) {
           alpaka::exec<Acc1D>(
               queue, wq, KernelExtendToQuads{}, view, queues, p, quadPieces, KernelExtendToQuads::kWhole);
+        } else if (!KernelExtendToQuads::splitAt(binnedLayerIds[p])) {
+          alpaka::exec<Acc1D>(
+              queue, wq, KernelExtendToQuads{}, view, queues, p, quadPieces, KernelExtendToQuads::kWhole);
+          alpaka::exec<Acc1D>(queue, wc, KernelConfirmQuads{}, view, queues);
+          // only the candidates whose forwarding waited for their pending quads
+          alpaka::exec<Acc1D>(queue, wf, KernelForwardQuadCandidates{}, view, queues, p, quadPieces, 1);
         } else {
           // a GPU at the positions with long windows: the hits that can pass (a light kernel, many blocks), their
-          // tests, the forwarding (a light kernel)
+          // tests, the forwarding
           alpaka::exec<Acc1D>(
               queue, make_workdiv<Acc1D>(1024, kThreads), KernelScanQuadWindows{}, view, queues, p, quadPieces);
           alpaka::exec<Acc1D>(
               queue, wq, KernelExtendToQuads{}, view, queues, p, quadPieces, KernelExtendToQuads::kPairs);
-          // (the forwarding, a light kernel striding over the triplets: 128 blocks were faster than 1024 or 256)
-          alpaka::exec<Acc1D>(
-              queue, make_workdiv<Acc1D>(128, kThreads), KernelForwardQuadCandidates{}, view, queues, p, quadPieces);
+          alpaka::exec<Acc1D>(queue, wc, KernelConfirmQuads{}, view, queues);
+          alpaka::exec<Acc1D>(queue, wf, KernelForwardQuadCandidates{}, view, queues, p, quadPieces, 0);
         }
         alpaka::exec<Acc1D>(queue, make_workdiv<Acc1D>(4, kThreads), KernelReleaseConsumedChunks{}, view, queues, p);
       }
@@ -136,8 +147,20 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     Q.counters = counters;
     Q.quads = quads;
     Q.quadCapacity = quadCapacity;
-    // stage c's found flags, one per candidate a queue can hold (cleared by KernelExtendToTripletsMiss as it reads them; a
-    // CPU backend's KernelExtendToTriplets forwards the misses itself)
+    // a GPU: stage d's quads waiting for their OT confirmations (KernelConfirmQuads), at most quadCapacity per position
+    // (more: the event reruns with a larger quad buffer)
+    auto pendingBuffer = make_device_buffer<mkseeder::PendingConfirm[]>(queue, kGpu ? quadCapacity : 1u);
+    // a GPU: the misses' count-scan-scatter table (KernelExtendToTripletsMiss, KernelScatterMisses); its mask and
+    // ticket words start at 0 (the scan's last block resets them)
+    auto missCssBuffer = make_device_buffer<uint32_t[]>(queue, kGpu ? mkseeder::Queues::kMissCssWords : 1u);
+    if constexpr (kGpu) {
+      Q.pending = pendingBuffer.data();
+      Q.pendingCapacity = quadCapacity;
+      Q.missCss = missCssBuffer.data();
+      memsetColumn(queue, Q.missCss + 64 * mkseeder::Queues::kMissCssMaxBlocks, 4, 0);
+    }
+    // stage c's found flags, one per candidate a queue can hold (cleared by KernelExtendToTripletsMiss and
+    // KernelScatterMisses; a CPU backend's KernelExtendToTriplets forwards the misses itself)
     if constexpr (kGpu)
       memsetColumn(queue, Q.tripletStage.foundTriplet().data(), nCand, 0);
     // a GPU: the piece list of stage b (KernelFindStartDoublets), 256k (work item, piece) pairs = 2 MB, and stage d's
@@ -157,7 +180,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
       if constexpr (kGpu) {
         memsetColumn(queue, pieces.data, 1, 0);
         memsetColumn(queue, quadPieces.data, 1, 0);
-        memsetColumn(queue, &counters->stageCItems, 2, 0);  // and stageCNetBlocks
+        memsetColumn(queue, &counters->stageCItems, 3, 0);  // and stageCNetBlocks, nPending
       }
       memsetColumn(queue, &counters->nextFreshChunk, 2, 0);
       memsetColumn(queue, Q.chunkTable.chunk().data(), size_t(nq) * mcpq, 0xff);

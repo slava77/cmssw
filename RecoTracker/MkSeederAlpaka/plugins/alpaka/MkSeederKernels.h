@@ -1040,10 +1040,10 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
   // ---- stage b
   // A GPU: the doublets that pass doubletCuts() are gathered per block (work item, hit of B) in shared memory and then
   // tested (testHitB: holes, gap map, shape, routing) by all threads of the block together, instead of by the item's
-  // thread alone (the testHitB part is most of the kernel and ran on few lanes of a warp); the candidates are pushed per
-  // block (blockPush). The same doublets and tests; only the order of the pushes changes. Work compaction to restore
-  // SIMD efficiency: cf. Aila & Laine, HPG 2009 (doi:10.1145/1572769.1572792); Billeter et al., HPG 2009
-  // (doi:10.1145/1572769.1572795).
+  // thread alone (the testHitB part is most of the kernel and ran on few lanes of a warp); the block's candidates then
+  // get their slots with one reservation per (block, queue) (blockReserve). The same doublets and tests; only the order
+  // of the pushes changes. Work compaction to restore SIMD efficiency: cf. Aila & Laine, HPG 2009
+  // (doi:10.1145/1572769.1572792); Billeter et al., HPG 2009 (doi:10.1145/1572769.1572795).
   struct StageBGather {
     uint32_t *w, *kb, *count;
     uint32_t cap;
@@ -1081,16 +1081,63 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
         const uint32_t n = gn < kGatherCap ? gn : kGatherCap;
         const uint32_t t = alpaka::getIdx<alpaka::Block, alpaka::Threads>(acc)[0u];
         const uint32_t nth = alpaka::getWorkDiv<alpaka::Block, alpaka::Threads>(acc)[0u];
-        // the gathered doublets tested by all threads, their candidates pushed per block (one atomicAdd per (block,
-        // queue) instead of one per candidate on the queue's count)
-        for (uint32_t i0 = 0; i0 < n; i0 += nth) {
-          const uint32_t i = i0 + t;
+        // the gathered doublets tested by all threads first (a candidate kept in shared memory as its target position
+        // + 1 in gq and its holes, inner holes and stage in gs; its hits and start positions from gw, gk), then one
+        // reservation per (block, queue) for all of them (blockReserve), then the candidates written
+        constexpr int kMaxPositions = 64;
+        auto &gq = alpaka::declareSharedVar<uint8_t[kGatherCap], __COUNTER__>(acc);
+        auto &gs = alpaka::declareSharedVar<uint8_t[kGatherCap], __COUNTER__>(acc);
+        auto &cnt = alpaka::declareSharedVar<uint32_t[kMaxPositions], __COUNTER__>(acc);
+        auto &first = alpaka::declareSharedVar<uint32_t[kMaxPositions], __COUNTER__>(acc);
+        auto &firstChunk = alpaka::declareSharedVar<int[kMaxPositions], __COUNTER__>(acc);
+        const int np = finder.chain.nPositions;
+        for (uint32_t q = t; q < uint32_t(np); q += nth)
+          cnt[q] = 0;
+        alpaka::syncBlockThreads(acc);
+        for (uint32_t i = t; i < n; i += nth) {
           Candidate c{};
           int nq = -1;
-          if (i < n)
-            workItem(
-                acc, finder, candidateQueues, router, ml, gw[i], 0u, 0u, 1u, nullptr, nullptr, int(gk[i]), &c, &nq);
-          blockPush(acc, candidateQueues, finder.chain.nPositions, q2(finder, 0), nq, c);
+          workItem(acc, finder, candidateQueues, router, ml, gw[i], 0u, 0u, 1u, nullptr, nullptr, (int)gk[i], &c, &nq);
+          ALPAKA_ASSERT_ACC(nq < 0 || (c.holes < 16 && c.innerHoles < 2 && c.stage < 4));
+          gq[i] = uint8_t(nq + 1);
+          gs[i] = uint8_t(c.holes | c.innerHoles << 4 | c.stage << 5);
+          if (nq >= 0)
+            alpaka::atomicAdd(acc, &cnt[nq], 1u, alpaka::hierarchy::Threads{});
+        }
+        alpaka::syncBlockThreads(acc);
+        blockReserve(acc, candidateQueues, np, q2(finder, 0), cnt, first, firstChunk);
+        for (uint32_t q = t; q < uint32_t(np); q += nth)
+          cnt[q] = 0;
+        alpaka::syncBlockThreads(acc);
+        for (uint32_t i = t; i < n; i += nth) {
+          if (gq[i] == 0)
+            continue;
+          const int nq = int(gq[i]) - 1;
+          const uint32_t s = first[nq] + alpaka::atomicAdd(acc, &cnt[nq], 1u, alpaka::hierarchy::Threads{});
+          const int cid = chunkOfSlot(candidateQueues, q2(finder, 0), nq, s, first, firstChunk);
+          if (cid < 0) {
+            alpaka::atomicAdd(acc, &candidateQueues.counters->nLost, 1u, alpaka::hierarchy::Blocks{});
+            continue;
+          }
+          // the start pair of work item w (as workItem())
+          const uint32_t w = gw[i];
+          int lo = 0, hi = finder.chain.nStartPairs - 1;
+          while (lo < hi) {
+            const int mid = (lo + hi + 1) / 2;
+            if (finder.startPairs.firstWorkItem(mid) <= w)
+              lo = mid;
+            else
+              hi = mid - 1;
+          }
+          const auto startPair = finder.chainStarts[lo];
+          const uint32_t f = gs[i];
+          Candidate c;
+          c.hits[0] = w - finder.startPairs.firstWorkItem(lo), c.hits[1] = gk[i], c.hits[2] = 0;
+          c.positions[0] = startPair.positionA(), c.positions[1] = startPair.positionB(), c.positions[2] = 0;
+          c.holes = f & 15u, c.innerHoles = (f >> 4) & 1u, c.stage = f >> 5;
+          c.score = 0;
+          storeCandidate(
+              candidateQueues.pool, (uint32_t)cid * Queues::kCandidateChunkSize + s % Queues::kCandidateChunkSize, c);
         }
       } else {
         for (uint32_t w : cms::alpakatools::uniform_elements(acc, (uint32_t)finder.chainEvent.nWorkItems))
@@ -1640,12 +1687,168 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     alpaka::syncBlockThreads(acc);
   }
 
+  // blockPush()'s reservation for counts the block made itself (cnt[q], q < n, in shared memory; all its threads call
+  // it): per queue one atomicAdd, the chunks that start in the block's slots taken at once and published, the chunk of
+  // each queue's first slot resolved; the caller then writes slot first[q] + rank (chunkOfSlot())
+  template <typename TAcc>
+  ALPAKA_FN_ACC inline void blockReserve(const TAcc &acc,
+                                         const Queues &candidateQueues,
+                                         int n,
+                                         int qbase,
+                                         const uint32_t *cnt,
+                                         uint32_t *first,
+                                         int *firstChunk) {
+    constexpr int kMaxPositions = 64;
+    constexpr uint32_t kChunk = Queues::kCandidateChunkSize;
+    auto &ownFirst = alpaka::declareSharedVar<uint32_t[kMaxPositions], __COUNTER__>(acc);
+    auto &nOwn = alpaka::declareSharedVar<uint32_t, __COUNTER__>(acc);
+    auto &nFree = alpaka::declareSharedVar<uint32_t, __COUNTER__>(acc);
+    auto &freeTop = alpaka::declareSharedVar<uint32_t, __COUNTER__>(acc);
+    auto &fresh = alpaka::declareSharedVar<uint32_t, __COUNTER__>(acc);
+    const uint32_t t = alpaka::getIdx<alpaka::Block, alpaka::Threads>(acc)[0u];
+    const uint32_t nth = alpaka::getWorkDiv<alpaka::Block, alpaka::Threads>(acc)[0u];
+    const uint32_t mcq = candidateQueues.maxChunksPerQueue;
+    MkSeederFinderCounters *counters = candidateQueues.counters;
+    if (t == 0)
+      nOwn = 0;
+    alpaka::syncBlockThreads(acc);
+    for (uint32_t q = t; q < uint32_t(n); q += nth) {
+      if (cnt[q] == 0)
+        continue;
+      const uint32_t s0 =
+          alpaka::atomicAdd(acc, &candidateQueues.queues.count(qbase + int(q)), cnt[q], alpaka::hierarchy::Blocks{});
+      const uint32_t c0 = (s0 + kChunk - 1) / kChunk, c1 = std::min((s0 + cnt[q] - 1) / kChunk + 1, mcq);
+      first[q] = s0;
+      ownFirst[q] = alpaka::atomicAdd(acc, &nOwn, c1 > c0 ? c1 - c0 : 0u, alpaka::hierarchy::Threads{});
+    }
+    alpaka::syncBlockThreads(acc);
+    if (t == 0 && nOwn > 0) {
+      uint32_t fc = alpaka::atomicAdd(acc, &counters->nFreeChunks, 0u, alpaka::hierarchy::Blocks{}), k = 0;
+      while (fc > 0) {
+        k = std::min(nOwn, fc);
+        const uint32_t prev = alpaka::atomicCas(acc, &counters->nFreeChunks, fc, fc - k, alpaka::hierarchy::Blocks{});
+        if (prev == fc)
+          break;
+        fc = prev, k = 0;
+      }
+      nFree = k, freeTop = fc - k;
+      fresh = k < nOwn ? alpaka::atomicAdd(acc, &counters->nextFreshChunk, nOwn - k, alpaka::hierarchy::Blocks{}) : 0u;
+    }
+    alpaka::syncBlockThreads(acc);
+    for (uint32_t q = t; q < uint32_t(n); q += nth) {
+      if (cnt[q] == 0)
+        continue;
+      const uint32_t s0 = first[q];
+      const uint32_t c0 = (s0 + kChunk - 1) / kChunk, c1 = std::min((s0 + cnt[q] - 1) / kChunk + 1, mcq);
+      for (uint32_t ci = c0; ci < c1; ++ci) {
+        const uint32_t o = ownFirst[q] + ci - c0;
+        const uint32_t f = fresh + (o - nFree);
+        const int cid =
+            o < nFree ? candidateQueues.freeChunks.chunk(freeTop + o) : (f < candidateQueues.poolChunks ? int(f) : -2);
+        alpaka::atomicExch(
+            acc, &candidateQueues.chunkTable.chunk((qbase + int(q)) * mcq + ci), cid, alpaka::hierarchy::Blocks{});
+      }
+    }
+    alpaka::syncBlockThreads(acc);
+    for (uint32_t q = t; q < uint32_t(n); q += nth) {
+      if (cnt[q] == 0 || first[q] % kChunk == 0 || first[q] / kChunk >= mcq)
+        continue;
+      int *tb = &candidateQueues.chunkTable.chunk((qbase + int(q)) * mcq + first[q] / kChunk);
+      int cid;
+      do {
+        cid = alpaka::atomicCas(acc, tb, -1, -1, alpaka::hierarchy::Blocks{});
+      } while (cid == -1);
+      firstChunk[q] = cid;
+    }
+    alpaka::syncBlockThreads(acc);
+  }
+  // the chunk of slot s of queue qbase + q after blockReserve()
+  ALPAKA_FN_ACC inline int chunkOfSlot(
+      const Queues &candidateQueues, int qbase, int q, uint32_t s, const uint32_t *first, const int *firstChunk) {
+    constexpr uint32_t kChunk = Queues::kCandidateChunkSize;
+    const uint32_t mcq = candidateQueues.maxChunksPerQueue, ci = s / kChunk;
+    return ci >= mcq ? -2
+           : ci == first[q] / kChunk && first[q] % kChunk != 0
+               ? firstChunk[q]
+               : candidateQueues.chunkTable.chunk((qbase + q) * mcq + ci);
+  }
+
+#if defined(__CUDA_ARCH__)
+  // CUDA (WarpPushStage::flush): the pushes of the lanes in mask (converged) with queue q >= 0 (q < 0: none), per target
+  // queue (match_any) one atomicAdd by its leader, which takes the chunks that start in the reserved slots (the free list
+  // first, then fresh ones), publishes them and resolves the chunk ids of its peers
+  __device__ inline void warpPushLanes(const Queues &candidateQueues, uint32_t mask, int q, const Candidate &m) {
+    constexpr uint32_t kChunk = Queues::kCandidateChunkSize;
+    const uint32_t lane = threadIdx.x % 32u;
+    const uint32_t valid = __ballot_sync(mask, q >= 0);
+    if (q >= 0) {
+      {
+        const uint32_t mcq = candidateQueues.maxChunksPerQueue;
+        MkSeederFinderCounters *counters = candidateQueues.counters;
+        uint32_t *cnt = &candidateQueues.queues.count(q);
+        const uint32_t peers = __match_any_sync(valid, (unsigned long long)cnt);
+        const uint32_t leader = __ffs(peers) - 1, np = __popc(peers);
+        // the leader resolves the lanes' chunk ids (np <= 32 < kChunk: the slots span at most the partial first chunk
+        // and one that starts in them), so the lanes do not poll the chunk table (an atomicCAS per lane on its chunk's
+        // entry was the slow part of the per-lane version)
+        uint32_t base = 0;
+        int firstCid = -2, ownCid = -2;
+        if (lane == leader) {
+          base = atomicAdd(cnt, np);
+          const uint32_t c0 = (base + kChunk - 1) / kChunk, c1 = std::min((base + np - 1) / kChunk + 1, mcq);
+          const uint32_t nOwn = c1 > c0 ? c1 - c0 : 0u;
+          if (nOwn > 0) {
+            uint32_t fc = atomicAdd(&counters->nFreeChunks, 0u), k = 0;
+            while (fc > 0) {
+              k = std::min(nOwn, fc);
+              const uint32_t prev = atomicCAS(&counters->nFreeChunks, fc, fc - k);
+              if (prev == fc)
+                break;
+              fc = prev, k = 0;
+            }
+            const uint32_t freeTop = fc - k;
+            const uint32_t fresh = k < nOwn ? atomicAdd(&counters->nextFreshChunk, nOwn - k) : 0u;
+            for (uint32_t o = 0; o < nOwn; ++o) {
+              const uint32_t fr = fresh + (o - k);
+              const int cid = o < k ? candidateQueues.freeChunks.chunk(freeTop + o)
+                                    : (fr < candidateQueues.poolChunks ? int(fr) : -2);
+              atomicExch(&candidateQueues.chunkTable.chunk(q * mcq + c0 + o), cid);
+              if (o == 0)
+                ownCid = cid;
+            }
+          }
+          const uint32_t f0 = base / kChunk;
+          if (base % kChunk == 0)
+            firstCid = ownCid;
+          else if (f0 < mcq) {
+            // the chunk of the first slot: published by the push that reserved its slot 0 (it publishes before it
+            // waits for anything)
+            int *t = &candidateQueues.chunkTable.chunk(q * mcq + f0);
+            do {
+              firstCid = atomicCAS(t, -1, -1);
+            } while (firstCid == -1);
+          }
+        }
+        base = __shfl_sync(peers, base, leader);
+        firstCid = __shfl_sync(peers, firstCid, leader);
+        ownCid = __shfl_sync(peers, ownCid, leader);
+        const uint32_t sl = base + __popc(peers & ((1u << lane) - 1u)), ci = sl / kChunk;
+        const int cid = ci >= mcq ? -2 : ci == base / kChunk ? firstCid : ownCid;
+        if (cid < 0)
+          atomicAdd(&counters->nLost, 1u);
+        else
+          storeCandidate(candidateQueues.pool, (uint32_t)cid * kChunk + sl % kChunk, m);
+      }
+    }
+  }
+#endif
   // CUDA: a warp's pushes staged in shared memory (up to kCap per warp): add() from any lane at any time (a shared
   // atomicAdd; a full stage: the lane routes and pushes the candidate itself), flush() from all the warp's lanes
   // together: each lane routes a staged candidate (route(m) -> its target position, -1: dropped; it may set m's fields),
-  // then per target queue one atomicAdd on its count for the lanes' candidates and pushAt(). Another GPU: add() routes
-  // and pushes. A push() from a divergent loop waits for its atomicAdd on a count that many threads increment, and the
-  // routing runs on the few lanes that found something: the stage runs both with the warp's lanes together.
+  // then pushes them (warpPushLanes: per target queue one atomicAdd by its leader, which also resolves the lanes' chunk
+  // ids). Another GPU: add() routes and pushes. A push() from a divergent loop waits for its atomicAdd on a count that
+  // many threads increment, and the routing runs on the few lanes that found something: the stage runs both with the
+  // warp's lanes together.
   template <uint32_t kCap, uint32_t kMaxWarps>
   struct WarpPushStage {
     Candidate *cand;
@@ -1687,18 +1890,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
           if (lane < nl) {
             Candidate o = cand[e0 + lane];
             const int nq = route(o);
-            const uint32_t valid = __ballot_sync(nl == 32u ? 0xffffffffu : (1u << nl) - 1u, nq >= 0);
-            if (nq >= 0) {
-              const int q = qbase + nq;
-              uint32_t *cnt = &candidateQueues.queues.count(q);
-              const uint32_t peers = __match_any_sync(valid, (unsigned long long)cnt);
-              const uint32_t leader = __ffs(peers) - 1;
-              uint32_t base = 0;
-              if (lane == leader)
-                base = atomicAdd(cnt, (uint32_t)__popc(peers));
-              base = __shfl_sync(peers, base, leader);
-              pushAt(acc, candidateQueues, q, base + __popc(peers & ((1u << lane) - 1u)), o);
-            }
+            warpPushLanes(candidateQueues, nl == 32u ? 0xffffffffu : (1u << nl) - 1u, nq >= 0 ? qbase + nq : -1, o);
           }
         }
         __syncwarp();
@@ -1952,8 +2144,230 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     }
   }
 
-  // ---- stage c's misses at position p, forwarded on their own line (blockPush), a block of candidates at a time; with
-  // trip_net_c (filterPosition >= 0) also the stage-c network's pass over the next position's triplets
+  // ---- stage c's misses at position p by count-scan-scatter: KernelExtendToTripletsMiss decides per candidate j (the
+  // target position and stage, kept in tripletStage.foundTriplet(j) as (nq + 1) | st << 6, 0: none) and counts per
+  // (target queue, block) in shared memory, with no global atomics on the queues and no block barriers per round; the
+  // grid's last block scans the counts into slots per (queue, block), takes all the chunks that start in the new slots
+  // (one take) and publishes them, and adds the totals to the counts; KernelScatterMisses (the same grid and the same
+  // items per block) then writes the candidates. The same candidates in each queue as pushes per block (in another
+  // order).
+  template <typename TAcc>
+  ALPAKA_FN_ACC inline int missDecision(const TAcc &acc,
+                                        const ChainFinderInputs &finder,
+                                        const Queues &candidateQueues,
+                                        int p,
+                                        uint32_t j,
+                                        bool found,
+                                        const PackedChainPosition *ptab,
+                                        int &st) {
+    const MkSeederChainParameters &chainParameters = finder.chain;
+    Candidate c;
+    if (!readCandidate(candidateQueues, q2(finder, p), j, c) || (found && !chainParameters.alwaysForwardMisses))
+      return -1;
+    const int h = c.holes + (c.stage == 2);
+    if (h > chainParameters.maxHoles)
+      return -1;
+    float cz0, ccot;
+    line(acc, finder, c, cz0, ccot);
+    const int nq = nextCrossedPositionT(acc, finder, ptab, p, cz0, ccot, chainParameters.allowAnyOuterTracker, st);
+    if (nq < 0 || finder.chainPositions[nq].binnedLayerId() < 0 || skipOuterTrackerMiss(finder, found, nq) ||
+        skipMissOutsideGap(finder, c, p, cz0, ccot))
+      return -1;
+    return nq;
+  }
+  template <typename TAcc>
+  ALPAKA_FN_ACC inline void missCountScan(const TAcc &acc,
+                                          const ChainFinderInputs &finder,
+                                          const Queues &candidateQueues,
+                                          int p,
+                                          uint32_t nc,
+                                          const PackedChainPosition *ptab) {
+    constexpr uint32_t kMaxQ = 64, kMB = Queues::kMissCssMaxBlocks, kChunk = Queues::kCandidateChunkSize;
+    const int n = finder.chain.nPositions;
+    const uint32_t t = alpaka::getIdx<alpaka::Block, alpaka::Threads>(acc)[0u];
+    const uint32_t nth = alpaka::getWorkDiv<alpaka::Block, alpaka::Threads>(acc)[0u];
+    const uint32_t nb = alpaka::getWorkDiv<alpaka::Grid, alpaka::Blocks>(acc)[0u];
+    const uint32_t blk = alpaka::getIdx<alpaka::Grid, alpaka::Blocks>(acc)[0u];
+    ALPAKA_ASSERT_ACC(nb <= kMB && n <= int(kMaxQ));
+    uint32_t *css = candidateQueues.missCss;
+    uint32_t *mask = css + kMaxQ * kMB, *ticket = mask + 2;
+    auto &cnt = alpaka::declareSharedVar<uint32_t[kMaxQ], __COUNTER__>(acc);
+    auto &last = alpaka::declareSharedVar<bool, __COUNTER__>(acc);
+    for (uint32_t q = t; q < kMaxQ; q += nth)
+      cnt[q] = 0;
+    alpaka::syncBlockThreads(acc);
+    for (uint32_t j = blk * nth + t; j < nc; j += nb * nth) {
+      const bool found = candidateQueues.tripletStage.foundTriplet(j);
+      int st = 0;
+      const int nq = missDecision(acc, finder, candidateQueues, p, j, found, ptab, st);
+      candidateQueues.tripletStage.foundTriplet(j) = nq >= 0 ? uint8_t((nq + 1) | (st << 6)) : uint8_t(0);
+      if (nq >= 0)
+        alpaka::atomicAdd(acc, &cnt[nq], 1u, alpaka::hierarchy::Threads{});
+    }
+    alpaka::syncBlockThreads(acc);
+    for (uint32_t q = t; q < uint32_t(n); q += nth) {
+      css[q * kMB + blk] = cnt[q];
+      if (cnt[q])
+        alpaka::atomicOr(acc, &mask[q / 32], 1u << (q % 32), alpaka::hierarchy::Blocks{});
+    }
+    alpaka::syncBlockThreads(acc);
+    if (t == 0) {
+      alpaka::mem_fence(acc, alpaka::memory_scope::Device{});
+      last = alpaka::atomicAdd(acc, ticket, 1u, alpaka::hierarchy::Blocks{}) == nb - 1;
+    }
+    alpaka::syncBlockThreads(acc);
+    if (!last)
+      return;
+    alpaka::mem_fence(acc, alpaka::memory_scope::Device{});
+    // the last block: per targeted queue (a warp each) the exclusive scan over the blocks, the queue's new slots and
+    // the chunks that start in them
+    auto &first = alpaka::declareSharedVar<uint32_t[kMaxQ], __COUNTER__>(acc);
+    auto &total = alpaka::declareSharedVar<uint32_t[kMaxQ], __COUNTER__>(acc);
+    const uint64_t m = uint64_t(alpaka::atomicAdd(acc, &mask[0], 0u, alpaka::hierarchy::Blocks{})) |
+                       uint64_t(alpaka::atomicAdd(acc, &mask[1], 0u, alpaka::hierarchy::Blocks{})) << 32;
+    auto rd = [&](uint32_t i) { return alpaka::atomicAdd(acc, &css[i], 0u, alpaka::hierarchy::Blocks{}); };
+    if constexpr (kCudaAcc<TAcc>) {
+#if defined(__CUDA_ARCH__)
+      const uint32_t nw = nth / 32u, w = t / 32u, lane = t % 32u;
+      uint32_t qi = 0;
+      for (uint32_t q = 0; q < kMaxQ; ++q) {
+        if (!((m >> q) & 1u))
+          continue;
+        if (qi++ % nw != w)
+          continue;
+        // the warp's scan of the nb counts, a strip of per = ceil(nb / 32) per lane
+        const uint32_t per = (nb + 31u) / 32u, b0 = lane * per;
+        uint32_t sum = 0;
+        for (uint32_t k = 0; k < per; ++k)
+          if (b0 + k < nb)
+            sum += rd(q * kMB + b0 + k);
+        uint32_t inc = sum;  // the inclusive scan over the lanes (Hillis-Steele)
+        for (uint32_t d = 1; d < 32u; d <<= 1) {
+          const uint32_t v = warpShflAll(acc, inc, int(lane >= d ? lane - d : lane));
+          if (lane >= d)
+            inc += v;
+        }
+        const uint32_t tot = warpShflAll(acc, inc, 31);
+        const uint32_t s0 = candidateQueues.queues.count(q2(finder, 0) + int(q));
+        uint32_t o = s0 + inc - sum;
+        for (uint32_t k = 0; k < per; ++k)
+          if (b0 + k < nb) {
+            const uint32_t v = css[q * kMB + b0 + k];
+            css[q * kMB + b0 + k] = o;
+            o += v;
+          }
+        if (lane == 0)
+          first[q] = s0, total[q] = tot;
+      }
+#endif
+    } else if (t == 0) {
+      for (uint32_t q = 0; q < kMaxQ; ++q) {
+        if (!((m >> q) & 1u))
+          continue;
+        const uint32_t s0 = candidateQueues.queues.count(q2(finder, 0) + int(q));
+        uint32_t o = s0;
+        for (uint32_t k = 0; k < nb; ++k) {
+          const uint32_t v = rd(q * kMB + k);
+          css[q * kMB + k] = o;
+          o += v;
+        }
+        first[q] = s0, total[q] = o - s0;
+      }
+    }
+    alpaka::syncBlockThreads(acc);
+    // the chunks: one take for all the queues (thread 0), then published in parallel
+    auto &nOwn = alpaka::declareSharedVar<uint32_t, __COUNTER__>(acc);
+    auto &nFree = alpaka::declareSharedVar<uint32_t, __COUNTER__>(acc);
+    auto &freeTop = alpaka::declareSharedVar<uint32_t, __COUNTER__>(acc);
+    auto &fresh = alpaka::declareSharedVar<uint32_t, __COUNTER__>(acc);
+    auto &ownFirst = alpaka::declareSharedVar<uint32_t[kMaxQ], __COUNTER__>(acc);
+    const uint32_t mcq = candidateQueues.maxChunksPerQueue;
+    MkSeederFinderCounters *counters = candidateQueues.counters;
+    if (t == 0) {
+      uint32_t no = 0;
+      for (uint32_t q = 0; q < kMaxQ; ++q) {
+        if (!((m >> q) & 1u))
+          continue;
+        const uint32_t s0 = first[q], c0 = (s0 + kChunk - 1) / kChunk,
+                       c1 = std::min((s0 + total[q] - 1) / kChunk + 1, mcq);
+        ownFirst[q] = no;
+        no += c1 > c0 ? c1 - c0 : 0u;
+      }
+      uint32_t fc = alpaka::atomicAdd(acc, &counters->nFreeChunks, 0u, alpaka::hierarchy::Blocks{}), k = 0;
+      while (no > 0 && fc > 0) {
+        k = std::min(no, fc);
+        const uint32_t prev = alpaka::atomicCas(acc, &counters->nFreeChunks, fc, fc - k, alpaka::hierarchy::Blocks{});
+        if (prev == fc)
+          break;
+        fc = prev, k = 0;
+      }
+      nOwn = no, nFree = k, freeTop = fc - k;
+      fresh = k < no ? alpaka::atomicAdd(acc, &counters->nextFreshChunk, no - k, alpaka::hierarchy::Blocks{}) : 0u;
+    }
+    alpaka::syncBlockThreads(acc);
+    for (uint32_t q = 0; q < kMaxQ; ++q) {
+      if (!((m >> q) & 1u))
+        continue;
+      const uint32_t s0 = first[q], c0 = (s0 + kChunk - 1) / kChunk,
+                     c1 = std::min((s0 + total[q] - 1) / kChunk + 1, mcq);
+      for (uint32_t ci = c0 + t; ci < c1; ci += nth) {
+        const uint32_t o = ownFirst[q] + ci - c0, f = fresh + (o - nFree);
+        const int cid =
+            o < nFree ? candidateQueues.freeChunks.chunk(freeTop + o) : (f < candidateQueues.poolChunks ? int(f) : -2);
+        candidateQueues.chunkTable.chunk((q2(finder, 0) + int(q)) * mcq + ci) = cid;
+      }
+    }
+    alpaka::syncBlockThreads(acc);
+    for (uint32_t q = t; q < kMaxQ; q += nth)
+      if ((m >> q) & 1u)
+        candidateQueues.queues.count(q2(finder, 0) + int(q)) = first[q] + total[q];
+    if (t == 0)
+      mask[0] = 0, mask[1] = 0, *ticket = 0;
+  }
+  // the misses' scatter (after KernelExtendToTripletsMiss, on its grid)
+  class KernelScatterMisses {
+  public:
+    template <typename TAcc>
+    ALPAKA_FN_ACC void operator()(const TAcc &acc, ChainFinderInputs finder, Queues candidateQueues, int p) const {
+      if constexpr (kGpuAcc<TAcc>) {
+        constexpr uint32_t kMaxQ = 64, kMB = Queues::kMissCssMaxBlocks, kChunk = Queues::kCandidateChunkSize;
+        const uint32_t nc = std::min(candidateQueues.queues.count(q2(finder, p)),
+                                     candidateQueues.maxChunksPerQueue * Queues::kCandidateChunkSize);
+        const uint32_t t = alpaka::getIdx<alpaka::Block, alpaka::Threads>(acc)[0u];
+        const uint32_t nth = alpaka::getWorkDiv<alpaka::Block, alpaka::Threads>(acc)[0u];
+        const uint32_t nb = alpaka::getWorkDiv<alpaka::Grid, alpaka::Blocks>(acc)[0u];
+        const uint32_t blk = alpaka::getIdx<alpaka::Grid, alpaka::Blocks>(acc)[0u];
+        const uint32_t mcq = candidateQueues.maxChunksPerQueue;
+        auto &rank = alpaka::declareSharedVar<uint32_t[kMaxQ], __COUNTER__>(acc);
+        for (uint32_t q = t; q < kMaxQ; q += nth)
+          rank[q] = 0;
+        alpaka::syncBlockThreads(acc);
+        for (uint32_t j = blk * nth + t; j < nc; j += nb * nth) {
+          const uint32_t d = candidateQueues.tripletStage.foundTriplet(j);
+          if (d == 0)
+            continue;
+          candidateQueues.tripletStage.foundTriplet(j) = 0;  // for the next position
+          const int nq = int(d & 63u) - 1;
+          Candidate c;
+          readCandidate(candidateQueues, q2(finder, p), j, c);
+          const int h = c.holes + (c.stage == 2);
+          c.innerHoles += h > c.holes;
+          c.holes = h, c.stage = d >> 6;
+          const uint32_t s = candidateQueues.missCss[nq * kMB + blk] +
+                             alpaka::atomicAdd(acc, &rank[nq], 1u, alpaka::hierarchy::Threads{});
+          const uint32_t ci = s / kChunk;
+          const int cid = ci < mcq ? candidateQueues.chunkTable.chunk((q2(finder, 0) + nq) * mcq + ci) : -2;
+          if (cid < 0)
+            alpaka::atomicAdd(acc, &candidateQueues.counters->nLost, 1u, alpaka::hierarchy::Blocks{});
+          else
+            storeCandidate(candidateQueues.pool, (uint32_t)cid * kChunk + s % kChunk, c);
+        }
+      }
+    }
+  };
+
+  // stage c's misses at position p (a GPU): counted and their slots reserved (missCountScan; KernelScatterMisses writes
+  // them); with trip_net_c (filterPosition >= 0) also the stage-c network's pass over the next position's triplets
   // (stageCNetFilterQueue). A GPU: the by-value arguments are copied once per block into shared memory
   // (blockCopyOfArgument) and read from there: the functions called take them by reference, so nvcc would otherwise copy
   // them (~1.5 kB) to every thread's stack at each launch (local-memory stores of ~1.7 GB per PU200 event; cf. the CUDA C++
@@ -1983,50 +2397,17 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                                                    int p,
                                                    int filterPosition,
                                                    int spare) {
-      const MkSeederChainParameters &chainParameters = finder.chain;
-      const int n = chainParameters.nPositions;
-      const uint32_t nc = std::min(candidateQueues.queues.count(q2(finder, p)),
-                                   candidateQueues.maxChunksPerQueue * Queues::kCandidateChunkSize);
-      const PackedChainPosition *ptab = nullptr;
-      if constexpr (kGpuAcc<TAcc>)
-        ptab = blockChainPositions(acc, finder);  // the routing from shared memory
       // stage c's item counter for its next launch (KernelExtendToTriplets has finished)
       if (cms::alpakatools::once_per_grid(acc))
         candidateQueues.counters->stageCItems = 0;
-      const uint32_t t = alpaka::getIdx<alpaka::Block, alpaka::Threads>(acc)[0u];
-      const uint32_t nth = alpaka::getWorkDiv<alpaka::Block, alpaka::Threads>(acc)[0u];
-      const uint32_t nb = alpaka::getWorkDiv<alpaka::Grid, alpaka::Blocks>(acc)[0u];
-      for (uint32_t j0 = alpaka::getIdx<alpaka::Grid, alpaka::Blocks>(acc)[0u] * nth; j0 < nc; j0 += nb * nth) {
-        const uint32_t j = j0 + t;
-        Candidate m;
-        int nq = -1;
-        if (j < nc) {
-          const bool found = candidateQueues.tripletStage.foundTriplet(j);
-          candidateQueues.tripletStage.foundTriplet(j) = 0;  // for the next position
-          Candidate c;
-          if (readCandidate(candidateQueues, q2(finder, p), j, c) && !(found && !chainParameters.alwaysForwardMisses)) {
-            const int h = c.holes + (c.stage == 2);
-            if (h <= chainParameters.maxHoles) {
-              float cz0, ccot;
-              line(acc, finder, c, cz0, ccot);
-              int st;
-              nq = nextCrossedPositionT(acc, finder, ptab, p, cz0, ccot, chainParameters.allowAnyOuterTracker, st);
-              if (nq < 0 || finder.chainPositions[nq].binnedLayerId() < 0 || skipOuterTrackerMiss(finder, found, nq) ||
-                  skipMissOutsideGap(finder, c, p, cz0, ccot))
-                nq = -1;
-              else {
-                m = c;
-                m.innerHoles += h > c.holes;
-                m.holes = h, m.stage = st;
-              }
-            }
-          }
-        }
-        blockPush(acc, candidateQueues, n, q2(finder, 0), nq, m);
-      }
-      if constexpr (kGpuAcc<TAcc>)
+      if constexpr (kGpuAcc<TAcc>) {
+        const uint32_t nc = std::min(candidateQueues.queues.count(q2(finder, p)),
+                                     candidateQueues.maxChunksPerQueue * Queues::kCandidateChunkSize);
+        // the misses counted and their slots reserved (written by KernelScatterMisses)
+        missCountScan(acc, finder, candidateQueues, p, nc, blockChainPositions(acc, finder));
         if (filterPosition >= 0)
           stageCNetFilterQueue(acc, finder, candidateQueues, filterPosition, spare);
+      }
     }
   };
 
@@ -2091,6 +2472,10 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
   // tripletStage.foundTriplet, which KernelExtendToTripletsMiss left cleared: 1 found, 4 its pairs did not fit; then a
   // thread per candidate with flag 4: its whole window) and KernelForwardQuadCandidates (a thread per candidate: the
   // forwarding / triplet seed; the flags cleared).
+  // A GPU: take()'s OT confirmations (OT2-P, OT1-P) are not done here: a quad that needs one goes to the pending list
+  // (PendingConfirm) and KernelConfirmQuads tests it, sets the candidate's found flag and emits it; a candidate with no
+  // quad found yet but pending ones leaves its forwarding / triplet seed to KernelForwardQuadCandidates (flag 2 after
+  // kWhole; after kPairs as always). The OT code out of this kernel: 168 instead of 255 registers, more warps in flight.
   class KernelExtendToQuads {
   public:
     // kWhole: the candidates' windows scanned and the candidates forwarded (a CPU backend; a GPU at the positions not
@@ -2186,6 +2571,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                : finder.windowTableByQuad[((c.positions[0] * n + c.positions[1]) * n + c.positions[2]) * n + p]
                      .windowTable();
         bool found = false;
+        [[maybe_unused]] bool deferred = false;  // a GPU: a quad of the candidate on the pending list
         const bool inner_ok =
             !chainParameters.innerOuterTrackerOnly || !c.innerHoles || !finder.chainPositions[p].isPixel();
         // a CPU backend: the helix only for the candidates that search the layer (H is not used otherwise)
@@ -2309,74 +2695,60 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
               const bool dropped = minPixFail || psRejectQuad(acc, fin, c, p, ih, H.k, pte);
               if (dropped && found)
                 return;
-              if (fin.chain.ot2LayerId >= 0 && fin.chainPositions[p].layerId() == 4) {
-                // OT2-P for the helix through b, c, d
-                const EventLayer L2 = fin.layers[fin.chain.ot2LayerId];
-                HelixF H3;
-                H3.make(acc,
-                        fin.hits.xBeam(ib),
-                        fin.hits.yBeam(ib),
-                        fin.hits.z(ib),
-                        fin.hits.xBeam(ic),
-                        fin.hits.yBeam(ic),
-                        fin.hits.xBeam(ih),
-                        fin.hits.yBeam(ih),
-                        fin.hits.z(ih));
-                if (fin.chain.ot2LocalWindowScale > 0 && fin.chainPositions[c.positions[0]].isPixel() &&
-                    fin.chainPositions[c.positions[1]].isPixel() && fin.chainPositions[c.positions[2]].isPixel()) {
-                  if (localWindowHit(acc, fin, fin.chain.ot2LayerId, H3, pte) == 0)
-                    return;
-                } else if (fin.chain.ot2LocalSigma > 0) {
-                  // fk_ot2_lsig: the local chi2; a quad exempted by fk_ot2_gate passes without a hit (fk_ot2_lgate 0: no
-                  // search) or needs one within fk_ot2_lgate sigma
-                  const bool gated = c.score + fk_d < fin.chain.ot2ConfirmationGate;
-                  const float sc = gated ? fin.chain.ot2LocalGateSigma : fin.chain.ot2LocalSigma;
-                  float best;
-                  const float sc2 = sc * sc;
-                  if (sc > 0 &&
-                      localChi2Hit(acc, fin, fin.chain.ot2LayerId, H3, pte, sc, fin.chain.ot2LocalSigmaY, best, sc2) ==
-                          0 &&
-                      !(best < sc2))
-                    return;
-                } else {
-                  float zm = 0, dpb = 0, dzb = 0, scb = 0;
-                  const float ip2 = 1.0f / std::max(0.9f, pte);
-                  const float wp2 =
-                      fin.chain.ot2WindowScale *
-                      std::max(fin.chain.ot2PhiWindowA + fin.chain.ot2PhiWindowB * ip2, fin.chain.ot2PhiWindowMin);
-                  const float wz2 = fin.chain.ot2WindowScale * (fin.chain.ot2QWindowA + fin.chain.ot2QWindowB * ip2);
-                  const int kn = next_hit(acc,
-                                          fin,
-                                          L2,
-                                          fin.layerGeometry[fin.chain.ot2LayerId],
-                                          H3,
-                                          pte,
-                                          wp2,
-                                          wz2,
-                                          zm,
-                                          dpb,
-                                          dzb,
-                                          scb,
-                                          (fin.psMode & 2) && L2.firstOTHit() >= 0
-                                              ? fin.otHits.psMatches().data() + L2.firstOTHit()
-                                              : nullptr);
-                  if (kn != -2 && alpaka::math::abs(acc, zm) < L2.qHi() - 2) {
-                    const bool pass =
-                        kn >= 0 && alpaka::math::abs(acc, dpb) < wp2 && alpaka::math::abs(acc, dzb) < wz2 &&
-                        (fin.chain.ot2ConfirmationSigma <= 0 || c.score + fk_d < fin.chain.ot2ConfirmationGate ||
-                         scb < fin.chain.ot2ConfirmationSigma * fin.chain.ot2ConfirmationSigma);
-                    if (!pass)
-                      return;
-                  }
-                }
-              }
-              {
+              // the quad (its cleaning score with the pattern's own windows)
+              auto makeQuad = [&]() {
+                Quad o;
+                o.layers[0] = fin.chainPositions[c.positions[0]].layerId(),
+                o.layers[1] = fin.chainPositions[c.positions[1]].layerId(),
+                o.layers[2] = fin.chainPositions[c.positions[2]].layerId();
+                o.layers[3] = fin.chainPositions[p].layerId();
+                o.hits[0] = fin.hits.clusterIndex(ia), o.hits[1] = fin.hits.clusterIndex(ib),
+                o.hits[2] = fin.hits.clusterIndex(ic), o.hits[3] = fin.hits.clusterIndex(ih);
+                // the cleaning score with the pattern's own windows
+                const bool dc = fin.layerGeometry[fin.chainPositions[c.positions[2]].binnedLayerId()].isDisc();
+                const float ua = dc ? fin.hits.z(ia) : fin.hits.r(ia), ub = dc ? fin.hits.z(ib) : fin.hits.r(ib),
+                            uc = dc ? fin.hits.z(ic) : fin.hits.r(ic);
+                const float qa = dc ? fin.hits.r(ia) : fin.hits.z(ia), qb = dc ? fin.hits.r(ib) : fin.hits.z(ib),
+                            qcc = dc ? fin.hits.r(ic) : fin.hits.z(ic);
+                const float rqc = (qcc - (qa + (qb - qa) * (uc - ua) / (ub - ua))) / w.qWindowC();
+                const float wpc = w.phiWindowA() + w.phiWindowB() * ipt, wqc = w.qWindowA() + w.qWindowB() * ipt;
+                const float dph2 = s2 * (1 + s2 * (1.0f / 3));
+                const float sc = rqc * rqc + dph2 / (wpc * wpc) + (dq / wqc) * (dq / wqc);
+                o.score = alpaka::math::isfinite(acc, sc) ? sc : 1e30f;
+                o.fakeScore = c.score + fk_d;
+                o.pt = pte;
+                return o;
+              };
+              if constexpr (kGpuAcc<TAcc>) {
                 const int ld = fin.chainPositions[p].layerId();
-                if (fin.chain.ot1LayerId >= 0 && (ld <= 3 || (ld >= 16 && ld <= 27) || (ld >= 38 && ld <= 49)) &&
-                    alpaka::math::abs(acc, ccot) < fin.chain.ot1MaxAbsCot &&
-                    c.score + fk_d >= fin.chain.ot1ConfirmationGate) {
-                  // OT1-P for the helix through b, c, d of a quad of four pixel hits
-                  const EventLayer L1 = fin.layers[fin.chain.ot1LayerId];
+                const bool needOT2 = fin.chain.ot2LayerId >= 0 && ld == 4;
+                const bool needOT1 = fin.chain.ot1LayerId >= 0 &&
+                                     (ld <= 3 || (ld >= 16 && ld <= 27) || (ld >= 38 && ld <= 49)) &&
+                                     alpaka::math::abs(acc, ccot) < fin.chain.ot1MaxAbsCot &&
+                                     c.score + fk_d >= fin.chain.ot1ConfirmationGate;
+                if (needOT2 || needOT1) {
+                  const bool abcPixel = fin.chainPositions[c.positions[0]].isPixel() &&
+                                        fin.chainPositions[c.positions[1]].isPixel() &&
+                                        fin.chainPositions[c.positions[2]].isPixel();
+                  const uint32_t k = alpaka::atomicAdd(acc, &qs.counters->nPending, 1u, alpaka::hierarchy::Blocks{});
+                  if (k < qs.pendingCapacity) {
+                    PendingConfirm &r = qs.pending[k];
+                    r.o = makeQuad();
+                    r.j = j, r.ib = ib, r.ic = ic, r.ih = ih, r.pte = pte, r.fsum = c.score + fk_d;
+                    r.flags =
+                        uint32_t(needOT2) | uint32_t(needOT1) << 1 | uint32_t(dropped) << 2 | uint32_t(abcPixel) << 3;
+                  } else {
+                    // a full list: the event reruns with a larger quad buffer (the list's capacity)
+                    alpaka::atomicAdd(acc, &qs.counters->nLost, 1u, alpaka::hierarchy::Blocks{});
+                    alpaka::atomicAdd(acc, &qs.counters->nQuads, qs.pendingCapacity, alpaka::hierarchy::Blocks{});
+                  }
+                  deferred = true;
+                  return;
+                }
+              } else {
+                if (fin.chain.ot2LayerId >= 0 && fin.chainPositions[p].layerId() == 4) {
+                  // OT2-P for the helix through b, c, d
+                  const EventLayer L2 = fin.layers[fin.chain.ot2LayerId];
                   HelixF H3;
                   H3.make(acc,
                           fin.hits.xBeam(ib),
@@ -2387,44 +2759,110 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                           fin.hits.xBeam(ih),
                           fin.hits.yBeam(ih),
                           fin.hits.z(ih));
-                  if (fin.chain.ot1LocalSigma > 0) {
-                    // fk_ot1_lsig: the local chi2
+                  if (fin.chain.ot2LocalWindowScale > 0 && fin.chainPositions[c.positions[0]].isPixel() &&
+                      fin.chainPositions[c.positions[1]].isPixel() && fin.chainPositions[c.positions[2]].isPixel()) {
+                    if (localWindowHit(acc, fin, fin.chain.ot2LayerId, H3, pte) == 0)
+                      return;
+                  } else if (fin.chain.ot2LocalSigma > 0) {
+                    // fk_ot2_lsig: the local chi2; a quad exempted by fk_ot2_gate passes without a hit (fk_ot2_lgate 0: no
+                    // search) or needs one within fk_ot2_lgate sigma
+                    const bool gated = c.score + fk_d < fin.chain.ot2ConfirmationGate;
+                    const float sc = gated ? fin.chain.ot2LocalGateSigma : fin.chain.ot2LocalSigma;
                     float best;
-                    const float ot1s2 = fin.chain.ot1LocalSigma * fin.chain.ot1LocalSigma;
-                    if (localChi2Hit(acc,
-                                     fin,
-                                     fin.chain.ot1LayerId,
-                                     H3,
-                                     pte,
-                                     fin.chain.ot1LocalSigma,
-                                     fin.chain.ot1LocalSigmaY,
-                                     best,
-                                     ot1s2) == 0 &&
-                        !(best < ot1s2))
+                    const float sc2 = sc * sc;
+                    if (sc > 0 &&
+                        localChi2Hit(
+                            acc, fin, fin.chain.ot2LayerId, H3, pte, sc, fin.chain.ot2LocalSigmaY, best, sc2) == 0 &&
+                        !(best < sc2))
                       return;
                   } else {
                     float zm = 0, dpb = 0, dzb = 0, scb = 0;
-                    const float pt1 = std::max(0.5f, pte);
-                    const float wp1 = fin.chain.ot1WindowScale * (0.0005f + 3.2e-3f / pt1),
-                                wz1 = fin.chain.ot1WindowScale * (0.075f + 0.0316f / pt1);
+                    const float ip2 = 1.0f / std::max(0.9f, pte);
+                    const float wp2 =
+                        fin.chain.ot2WindowScale *
+                        std::max(fin.chain.ot2PhiWindowA + fin.chain.ot2PhiWindowB * ip2, fin.chain.ot2PhiWindowMin);
+                    const float wz2 = fin.chain.ot2WindowScale * (fin.chain.ot2QWindowA + fin.chain.ot2QWindowB * ip2);
                     const int kn = next_hit(acc,
                                             fin,
-                                            L1,
-                                            fin.layerGeometry[fin.chain.ot1LayerId],
+                                            L2,
+                                            fin.layerGeometry[fin.chain.ot2LayerId],
                                             H3,
                                             pte,
-                                            wp1,
-                                            wz1,
+                                            wp2,
+                                            wz2,
                                             zm,
                                             dpb,
                                             dzb,
                                             scb,
-                                            (fin.psMode & 1) && L1.firstOTHit() >= 0
-                                                ? fin.otHits.psMatches().data() + L1.firstOTHit()
+                                            (fin.psMode & 2) && L2.firstOTHit() >= 0
+                                                ? fin.otHits.psMatches().data() + L2.firstOTHit()
                                                 : nullptr);
-                    if (kn != -2 && alpaka::math::abs(acc, zm) < L1.qHi() - 2) {
-                      if (kn < 0 || scb >= fin.chain.ot1WindowScale * fin.chain.ot1WindowScale)
+                    if (kn != -2 && alpaka::math::abs(acc, zm) < L2.qHi() - 2) {
+                      const bool pass =
+                          kn >= 0 && alpaka::math::abs(acc, dpb) < wp2 && alpaka::math::abs(acc, dzb) < wz2 &&
+                          (fin.chain.ot2ConfirmationSigma <= 0 || c.score + fk_d < fin.chain.ot2ConfirmationGate ||
+                           scb < fin.chain.ot2ConfirmationSigma * fin.chain.ot2ConfirmationSigma);
+                      if (!pass)
                         return;
+                    }
+                  }
+                }
+                {
+                  const int ld = fin.chainPositions[p].layerId();
+                  if (fin.chain.ot1LayerId >= 0 && (ld <= 3 || (ld >= 16 && ld <= 27) || (ld >= 38 && ld <= 49)) &&
+                      alpaka::math::abs(acc, ccot) < fin.chain.ot1MaxAbsCot &&
+                      c.score + fk_d >= fin.chain.ot1ConfirmationGate) {
+                    // OT1-P for the helix through b, c, d of a quad of four pixel hits
+                    const EventLayer L1 = fin.layers[fin.chain.ot1LayerId];
+                    HelixF H3;
+                    H3.make(acc,
+                            fin.hits.xBeam(ib),
+                            fin.hits.yBeam(ib),
+                            fin.hits.z(ib),
+                            fin.hits.xBeam(ic),
+                            fin.hits.yBeam(ic),
+                            fin.hits.xBeam(ih),
+                            fin.hits.yBeam(ih),
+                            fin.hits.z(ih));
+                    if (fin.chain.ot1LocalSigma > 0) {
+                      // fk_ot1_lsig: the local chi2
+                      float best;
+                      const float ot1s2 = fin.chain.ot1LocalSigma * fin.chain.ot1LocalSigma;
+                      if (localChi2Hit(acc,
+                                       fin,
+                                       fin.chain.ot1LayerId,
+                                       H3,
+                                       pte,
+                                       fin.chain.ot1LocalSigma,
+                                       fin.chain.ot1LocalSigmaY,
+                                       best,
+                                       ot1s2) == 0 &&
+                          !(best < ot1s2))
+                        return;
+                    } else {
+                      float zm = 0, dpb = 0, dzb = 0, scb = 0;
+                      const float pt1 = std::max(0.5f, pte);
+                      const float wp1 = fin.chain.ot1WindowScale * (0.0005f + 3.2e-3f / pt1),
+                                  wz1 = fin.chain.ot1WindowScale * (0.075f + 0.0316f / pt1);
+                      const int kn = next_hit(acc,
+                                              fin,
+                                              L1,
+                                              fin.layerGeometry[fin.chain.ot1LayerId],
+                                              H3,
+                                              pte,
+                                              wp1,
+                                              wz1,
+                                              zm,
+                                              dpb,
+                                              dzb,
+                                              scb,
+                                              (fin.psMode & 1) && L1.firstOTHit() >= 0
+                                                  ? fin.otHits.psMatches().data() + L1.firstOTHit()
+                                                  : nullptr);
+                      if (kn != -2 && alpaka::math::abs(acc, zm) < L1.qHi() - 2) {
+                        if (kn < 0 || scb >= fin.chain.ot1WindowScale * fin.chain.ot1WindowScale)
+                          return;
+                      }
                     }
                   }
                 }
@@ -2432,26 +2870,7 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
               found = true;
               if (dropped)  // min_pix or ps_seed (found stays set)
                 return;
-              Quad o;
-              o.layers[0] = fin.chainPositions[c.positions[0]].layerId(),
-              o.layers[1] = fin.chainPositions[c.positions[1]].layerId(),
-              o.layers[2] = fin.chainPositions[c.positions[2]].layerId();
-              o.layers[3] = fin.chainPositions[p].layerId();
-              o.hits[0] = fin.hits.clusterIndex(ia), o.hits[1] = fin.hits.clusterIndex(ib),
-              o.hits[2] = fin.hits.clusterIndex(ic), o.hits[3] = fin.hits.clusterIndex(ih);
-              // the cleaning score with the pattern's own windows
-              const bool dc = fin.layerGeometry[fin.chainPositions[c.positions[2]].binnedLayerId()].isDisc();
-              const float ua = dc ? fin.hits.z(ia) : fin.hits.r(ia), ub = dc ? fin.hits.z(ib) : fin.hits.r(ib),
-                          uc = dc ? fin.hits.z(ic) : fin.hits.r(ic);
-              const float qa = dc ? fin.hits.r(ia) : fin.hits.z(ia), qb = dc ? fin.hits.r(ib) : fin.hits.z(ib),
-                          qcc = dc ? fin.hits.r(ic) : fin.hits.z(ic);
-              const float rqc = (qcc - (qa + (qb - qa) * (uc - ua) / (ub - ua))) / w.qWindowC();
-              const float wpc = w.phiWindowA() + w.phiWindowB() * ipt, wqc = w.qWindowA() + w.qWindowB() * ipt;
-              const float dph2 = s2 * (1 + s2 * (1.0f / 3));
-              const float sc = rqc * rqc + dph2 / (wpc * wpc) + (dq / wqc) * (dq / wqc);
-              o.score = alpaka::math::isfinite(acc, sc) ? sc : 1e30f;
-              o.fakeScore = c.score + fk_d;
-              o.pt = pte;
+              const Quad o = makeQuad();
               if constexpr (kSerialAcc<TAcc>)
                 pend.quad(acc, fin, qs, o);
               else
@@ -2539,6 +2958,13 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
             // the pairs of a candidate (1) or its whole window (5: flag 4 kept for its pairs still to be skipped)
             if (found)
               candidateQueues.tripletStage.foundTriplet(j) = pairItem ? 1 : 5;
+            continue;
+          }
+        }
+        if constexpr (kGpuAcc<TAcc>) {
+          // the candidate's quads pending (none found yet): its forwarding / triplet seed after KernelConfirmQuads
+          if (deferred && !found) {
+            candidateQueues.tripletStage.foundTriplet(j) = 2;
             continue;
           }
         }
@@ -2706,16 +3132,21 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     }
   };
 
-  // a GPU, stage d at a position where KernelExtendToQuads::splitAt(), after its kPairs: KernelExtendToQuads's forwarding
-  // (a candidate with no quad, or any with alwaysForwardMisses, to its next crossed position, else its triplet seed), a
-  // thread per candidate, the pushes per block (blockPush). A light kernel: KernelExtendToQuads (255 registers) kept few
-  // warps in flight for these loads. Clears the found flags and the pair list. The same steps as KernelExtendToQuads's forwarding: keep them
-  // equal.
+  // a GPU, stage d at a position where KernelExtendToQuads::splitAt(), after its kPairs and KernelConfirmQuads:
+  // KernelExtendToQuads's forwarding (a candidate with no quad, or any with alwaysForwardMisses, to its next crossed
+  // position, else its triplet seed), a thread per candidate, the pushes per block (blockPush). A light kernel:
+  // KernelExtendToQuads (many registers) kept few warps in flight for these loads. Clears the found flags and the pair
+  // list. At the other positions (deferredOnly) the same for the candidates whose forwarding waited for
+  // KernelConfirmQuads after a kWhole launch. The same steps as KernelExtendToQuads's forwarding: keep them equal.
   class KernelForwardQuadCandidates {
   public:
     template <typename TAcc>
-    ALPAKA_FN_ACC void operator()(
-        const TAcc &acc, ChainFinderInputs finder, Queues candidateQueues, int p, WorkPieces pairs) const {
+    ALPAKA_FN_ACC void operator()(const TAcc &acc,
+                                  ChainFinderInputs finder,
+                                  Queues candidateQueues,
+                                  int p,
+                                  WorkPieces pairs,
+                                  int deferredOnly = 0) const {
       if constexpr (kGpuAcc<TAcc>) {
         const MkSeederChainParameters &chainParameters = finder.chain;
         const PackedChainPosition *const ptab = blockChainPositions(acc, finder);  // the routing from shared memory
@@ -2728,8 +3159,11 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
           const uint32_t j = j0 + t;
           Candidate m;
           int nq = -1;
-          if (j < nc) {
-            const bool found = candidateQueues.tripletStage.foundTriplet(j) & 1;
+          // deferredOnly (after KernelConfirmQuads following a kWhole launch): only the candidates with flag 2 (their
+          // forwarding waited for KernelConfirmQuads); every flag cleared
+          const uint8_t flag = j < nc ? candidateQueues.tripletStage.foundTriplet(j) : uint8_t(0);
+          if (j < nc && (!deferredOnly || (flag & 2))) {
+            const bool found = flag & 1;
             candidateQueues.tripletStage.foundTriplet(j) = 0;
             Candidate c;
             if ((!found || chainParameters.alwaysForwardMisses) &&
@@ -2764,6 +3198,8 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
                 tripletSeed();
             }
           }
+          if (j < nc && deferredOnly && flag && !(flag & 2))
+            candidateQueues.tripletStage.foundTriplet(j) = 0;
           blockPush(acc, candidateQueues, chainParameters.nPositions, q3(finder, 0), nq, m);
         }
         // the pair list empty for the next split position (after its last reader, kPairs)
@@ -2773,11 +3209,155 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     }
   };
 
+  // a GPU: the OT confirmations of stage d's pending quads (KernelExtendToQuads), a thread per
+  // quad, take()'s steps: a quad that passes sets its candidate's found flag (bit 1) and is emitted unless dropped
+  class KernelConfirmQuads {
+  public:
+    template <typename TAcc>
+    ALPAKA_FN_ACC void operator()(const TAcc &acc, ChainFinderInputs finder, Queues candidateQueues) const {
+      if constexpr (kGpuAcc<TAcc>) {
+        const ChainFinderInputs &fin = blockCopyOfArgument(acc, finder);
+        const Queues &qs = blockCopyOfArgument(acc, candidateQueues);
+        const uint32_t np = std::min(qs.counters->nPending, qs.pendingCapacity);
+        for (uint32_t k : cms::alpakatools::uniform_elements(acc, np)) {
+          const PendingConfirm r = qs.pending[k];
+          const uint32_t ib = r.ib, ic = r.ic, ih = r.ih;
+          const float pte = r.pte;
+          auto confirm = [&]() -> bool {
+            if (r.flags & 1) {
+              // OT2-P for the helix through b, c, d
+              const EventLayer L2 = fin.layers[fin.chain.ot2LayerId];
+              HelixF H3;
+              H3.make(acc,
+                      fin.hits.xBeam(ib),
+                      fin.hits.yBeam(ib),
+                      fin.hits.z(ib),
+                      fin.hits.xBeam(ic),
+                      fin.hits.yBeam(ic),
+                      fin.hits.xBeam(ih),
+                      fin.hits.yBeam(ih),
+                      fin.hits.z(ih));
+              if (fin.chain.ot2LocalWindowScale > 0 && (r.flags & 8)) {
+                if (localWindowHit(acc, fin, fin.chain.ot2LayerId, H3, pte) == 0)
+                  return false;
+              } else if (fin.chain.ot2LocalSigma > 0) {
+                // fk_ot2_lsig: the local chi2; a quad exempted by fk_ot2_gate passes without a hit (fk_ot2_lgate 0: no
+                // search) or needs one within fk_ot2_lgate sigma
+                const bool gated = r.fsum < fin.chain.ot2ConfirmationGate;
+                const float sc = gated ? fin.chain.ot2LocalGateSigma : fin.chain.ot2LocalSigma;
+                float best;
+                const float sc2 = sc * sc;
+                if (sc > 0 &&
+                    localChi2Hit(acc, fin, fin.chain.ot2LayerId, H3, pte, sc, fin.chain.ot2LocalSigmaY, best, sc2) ==
+                        0 &&
+                    !(best < sc2))
+                  return false;
+              } else {
+                float zm = 0, dpb = 0, dzb = 0, scb = 0;
+                const float ip2 = 1.0f / std::max(0.9f, pte);
+                const float wp2 =
+                    fin.chain.ot2WindowScale *
+                    std::max(fin.chain.ot2PhiWindowA + fin.chain.ot2PhiWindowB * ip2, fin.chain.ot2PhiWindowMin);
+                const float wz2 = fin.chain.ot2WindowScale * (fin.chain.ot2QWindowA + fin.chain.ot2QWindowB * ip2);
+                const int kn =
+                    next_hit(acc,
+                             fin,
+                             L2,
+                             fin.layerGeometry[fin.chain.ot2LayerId],
+                             H3,
+                             pte,
+                             wp2,
+                             wz2,
+                             zm,
+                             dpb,
+                             dzb,
+                             scb,
+                             (fin.psMode & 2) && L2.firstOTHit() >= 0 ? fin.otHits.psMatches().data() + L2.firstOTHit()
+                                                                      : nullptr);
+                if (kn != -2 && alpaka::math::abs(acc, zm) < L2.qHi() - 2) {
+                  const bool pass = kn >= 0 && alpaka::math::abs(acc, dpb) < wp2 && alpaka::math::abs(acc, dzb) < wz2 &&
+                                    (fin.chain.ot2ConfirmationSigma <= 0 || r.fsum < fin.chain.ot2ConfirmationGate ||
+                                     scb < fin.chain.ot2ConfirmationSigma * fin.chain.ot2ConfirmationSigma);
+                  if (!pass)
+                    return false;
+                }
+              }
+            }
+            {
+              if (r.flags & 2) {
+                // OT1-P for the helix through b, c, d of a quad of four pixel hits
+                const EventLayer L1 = fin.layers[fin.chain.ot1LayerId];
+                HelixF H3;
+                H3.make(acc,
+                        fin.hits.xBeam(ib),
+                        fin.hits.yBeam(ib),
+                        fin.hits.z(ib),
+                        fin.hits.xBeam(ic),
+                        fin.hits.yBeam(ic),
+                        fin.hits.xBeam(ih),
+                        fin.hits.yBeam(ih),
+                        fin.hits.z(ih));
+                if (fin.chain.ot1LocalSigma > 0) {
+                  // fk_ot1_lsig: the local chi2
+                  float best;
+                  const float ot1s2 = fin.chain.ot1LocalSigma * fin.chain.ot1LocalSigma;
+                  if (localChi2Hit(acc,
+                                   fin,
+                                   fin.chain.ot1LayerId,
+                                   H3,
+                                   pte,
+                                   fin.chain.ot1LocalSigma,
+                                   fin.chain.ot1LocalSigmaY,
+                                   best,
+                                   ot1s2) == 0 &&
+                      !(best < ot1s2))
+                    return false;
+                } else {
+                  float zm = 0, dpb = 0, dzb = 0, scb = 0;
+                  const float pt1 = std::max(0.5f, pte);
+                  const float wp1 = fin.chain.ot1WindowScale * (0.0005f + 3.2e-3f / pt1),
+                              wz1 = fin.chain.ot1WindowScale * (0.075f + 0.0316f / pt1);
+                  const int kn = next_hit(acc,
+                                          fin,
+                                          L1,
+                                          fin.layerGeometry[fin.chain.ot1LayerId],
+                                          H3,
+                                          pte,
+                                          wp1,
+                                          wz1,
+                                          zm,
+                                          dpb,
+                                          dzb,
+                                          scb,
+                                          (fin.psMode & 1) && L1.firstOTHit() >= 0
+                                              ? fin.otHits.psMatches().data() + L1.firstOTHit()
+                                              : nullptr);
+                  if (kn != -2 && alpaka::math::abs(acc, zm) < L1.qHi() - 2) {
+                    if (kn < 0 || scb >= fin.chain.ot1WindowScale * fin.chain.ot1WindowScale)
+                      return false;
+                  }
+                }
+              }
+            }
+            return true;
+          };
+          if (!confirm())
+            continue;
+          qs.tripletStage.foundTriplet(r.j) |= 1;
+          if (!(r.flags & 4))
+            emit(acc, qs, r.o);
+        }
+      }
+    }
+  };
+
   // ---- the chunks of the queues of position p (consumed) back to the free list
   class KernelReleaseConsumedChunks {
   public:
     template <typename TAcc>
     ALPAKA_FN_ACC void operator()(const TAcc &acc, ChainFinderInputs finder, Queues candidateQueues, int p) const {
+      if (candidateQueues.pending && cms::alpakatools::once_per_grid(acc))
+        candidateQueues.counters->nPending = 0;  // the pending list consumed (KernelConfirmQuads)
       for (int k = 0; k < 2; ++k) {
         const int queue = k ? q3(finder, p) : q2(finder, p);
         const uint32_t nch = std::min(

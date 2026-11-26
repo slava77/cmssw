@@ -20,6 +20,7 @@ namespace mkseeder {
     uint32_t chunksUsed[2];    // per z side its nextFreshChunk at the end
     uint32_t stageCItems;      // a GPU: stage c's items handed out to the blocks of KernelExtendToTriplets (0 between)
     uint32_t stageCNetBlocks;  // a GPU with trip_net_c: the blocks done with the network's pass (0 between)
+    uint32_t nPending;         // a GPU: stage d's quads waiting for their OT confirmations (KernelConfirmQuads)
   };
 
   // the quad / triplet cleaning: the items are decided in rounds; a round after one that left nothing

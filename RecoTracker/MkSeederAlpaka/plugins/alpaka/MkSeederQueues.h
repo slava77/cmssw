@@ -19,6 +19,16 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
   using QueuesView = ScratchView<::mkseeder::MkSeederQueuesSoA>;
   using ChunksView = ScratchView<::mkseeder::MkSeederChunksSoA>;
 
+  // a GPU: a quad of stage d waiting for its OT confirmations (KernelConfirmQuads): the quad, the
+  // candidate (its row in the triplet queue), the hits b, c, d, the helix pT, the fake-score sum c.score + fk_d; flags:
+  // 1 OT2-P, 2 OT1-P, 4 dropped (min_pix / ps_seed: only the found flag), 8 a, b, c pixel hits
+  struct PendingConfirm {
+    Quad o;
+    uint32_t j, ib, ic, ih;
+    float pte, fsum;
+    uint32_t flags;
+  };
+
   // a candidate in the kernels (a row of MkSeederCandidatesSoA): hits in the layers' bin order, chain positions
   // (pos[2] = 0: a doublet); its r-z line (a-b for a doublet, a-c for a triplet) is recomputed from the hits
   struct Candidate {
@@ -71,6 +81,13 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder {
     MkSeederFinderCounters *counters;
     mutable QuadsView quads;  // the found quads (counters->nQuads, at most quadCapacity)
     uint32_t quadCapacity;
+    // a GPU: the misses' per (target queue, block) counts, then offsets ([64][kMissCssMaxBlocks]), the
+    // targeted queues' mask (2 words) and the blocks-done ticket (KernelExtendToTripletsMiss, KernelScatterMisses)
+    uint32_t *missCss = nullptr;
+    static constexpr uint32_t kMissCssMaxBlocks = 1024, kMissCssWords = 64 * kMissCssMaxBlocks + 4;
+    // a GPU: stage d's quads waiting for their OT confirmations (counters->nPending of them)
+    PendingConfirm *pending = nullptr;
+    uint32_t pendingCapacity = 0;
   };
 
 }  // namespace ALPAKA_ACCELERATOR_NAMESPACE::mkseeder
