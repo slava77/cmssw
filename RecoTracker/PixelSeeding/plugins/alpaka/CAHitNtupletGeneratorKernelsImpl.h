@@ -656,15 +656,71 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
         auto const reject = dupPassThrough ? Quality::loose : Quality::dup;
 
         ALPAKA_ASSERT_ACC(nCells);
-        for (auto idx : cms::alpakatools::uniform_elements(acc, *nCells)) {
-          const int ntr = static_cast<int>(cellTracksHisto->size(idx));
-          if (ntr > kDupHeavyMinTracks) {
-            const uint32_t slot = alpaka::atomicAdd(acc, heavyCells, 1u, alpaka::hierarchy::Blocks{});
-            ALPAKA_ASSERT_ACC(slot < heavyCellsCapacity);
-            heavyCells[1 + slot] = idx;
-          } else if (ntr >= 2) {
-            fastDupRemoverCell<false>(
-                acc, cellTracksHisto->begin(idx), tracks_view, qualityScratch, ntr, 0, 1, reject, fastDupNSigma2);
+        if constexpr (alpaka::isSingleThreadAcc<Acc1D>) {
+          for (auto idx : cms::alpakatools::uniform_elements(acc, *nCells)) {
+            const int ntr = static_cast<int>(cellTracksHisto->size(idx));
+            if (ntr > kDupHeavyMinTracks) {
+              const uint32_t slot = alpaka::atomicAdd(acc, heavyCells, 1u, alpaka::hierarchy::Blocks{});
+              ALPAKA_ASSERT_ACC(slot < heavyCellsCapacity);
+              heavyCells[1 + slot] = idx;
+            } else if (ntr >= 2) {
+              fastDupRemoverCell<false>(
+                  acc, cellTracksHisto->begin(idx), tracks_view, qualityScratch, ntr, 0, 1, reject, fastDupNSigma2);
+            }
+          }
+        } else {
+          // GPU backends: most cells have fewer than two tracks, so with one cell per thread most threads of a warp
+          // would be idle while a few process their cells' tracks one after the other. Instead, each block takes
+          // kChunk consecutive cells and spreads the (cell, track) pairs of the light cells evenly over its threads;
+          // each pair runs the cooperative version of fastDupRemoverCell for one track of its cell. The demotions
+          // are atomicMin on qualityScratch, so the result does not depend on how the work is split.
+          constexpr uint32_t kChunk = 64;
+          assert((alpaka::getWorkDiv<alpaka::Block, alpaka::Threads>(acc)[0u] == kChunk));
+          auto &sCount = alpaka::declareSharedVar<uint32_t[kChunk], __COUNTER__>(acc);
+          auto &ws = alpaka::declareSharedVar<uint32_t[32], __COUNTER__>(acc);
+          uint32_t const t = alpaka::getIdx<alpaka::Block, alpaka::Threads>(acc)[0u];
+          uint32_t const nBlocks = alpaka::getWorkDiv<alpaka::Grid, alpaka::Blocks>(acc)[0u];
+          uint32_t const n = *nCells;
+          for (uint32_t first = alpaka::getIdx<alpaka::Grid, alpaka::Blocks>(acc)[0u] * kChunk; first < n;
+               first += nBlocks * kChunk) {
+            uint32_t count = 0;
+            if (first + t < n) {
+              const int ntr = static_cast<int>(cellTracksHisto->size(first + t));
+              if (ntr > kDupHeavyMinTracks) {
+                const uint32_t slot = alpaka::atomicAdd(acc, heavyCells, 1u, alpaka::hierarchy::Blocks{});
+                ALPAKA_ASSERT_ACC(slot < heavyCellsCapacity);
+                heavyCells[1 + slot] = first + t;
+              } else if (ntr >= 2) {
+                count = ntr;
+              }
+            }
+            sCount[t] = count;
+            alpaka::syncBlockThreads(acc);
+            cms::alpakatools::blockPrefixScan(acc, sCount, kChunk, ws);  // inclusive; ends with a barrier
+            uint32_t const total = sCount[kChunk - 1];
+            for (uint32_t pIndex = t; pIndex < total; pIndex += kChunk) {
+              uint32_t lo = 0, hi = kChunk - 1;
+              while (lo < hi) {
+                uint32_t const mid = (lo + hi) / 2;
+                if (sCount[mid] > pIndex)
+                  hi = mid;
+                else
+                  lo = mid + 1;
+              }
+              uint32_t const before = lo > 0 ? sCount[lo - 1] : 0u;
+              const int ntr = static_cast<int>(sCount[lo] - before);
+              const int i = static_cast<int>(pIndex - before);
+              fastDupRemoverCell<true>(acc,
+                                       cellTracksHisto->begin(first + lo),
+                                       tracks_view,
+                                       qualityScratch,
+                                       ntr,
+                                       i,
+                                       ntr,
+                                       reject,
+                                       fastDupNSigma2);
+            }
+            alpaka::syncBlockThreads(acc);  // sCount is reused by the next chunk
           }
         }
       }
