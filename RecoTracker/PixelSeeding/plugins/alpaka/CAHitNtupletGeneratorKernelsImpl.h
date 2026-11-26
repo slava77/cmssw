@@ -739,25 +739,84 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
         constexpr bool kLengthFirst = std::is_same_v<pixelTopology::Phase2OTVectorHits, TrackerTraits>;
 
         ALPAKA_ASSERT_ACC(nCells);
-        for (auto idx : cms::alpakatools::uniform_elements(acc, *nCells)) {
-          const int ntr = static_cast<int>(cellTracksHisto->size(idx));
-          if (ntr > kDupHeavyMinTracks) {
-            const uint32_t slot = alpaka::atomicAdd(acc, heavyCells, 1u, alpaka::hierarchy::Blocks{});
-            ALPAKA_ASSERT_ACC(slot < heavyCellsCapacity);
-            heavyCells[1 + slot] = idx;
-          } else if (ntr >= 2) {
-            fastDupRemoverCell<false, kLengthFirst>(acc,
-                                                    cellTracksHisto->begin(idx),
-                                                    foundNtuplets,
-                                                    tracks_view,
-                                                    qualityScratch,
-                                                    ntr,
-                                                    0,
-                                                    1,
-                                                    reject,
-                                                    fastDupNSigma2,
-                                                    fastDupMaxChi2ForLengthFirst,
-                                                    fastDupMinHitsToKeepApart);
+        if constexpr (alpaka::isSingleThreadAcc<Acc1D>) {
+          for (auto idx : cms::alpakatools::uniform_elements(acc, *nCells)) {
+            const int ntr = static_cast<int>(cellTracksHisto->size(idx));
+            if (ntr > kDupHeavyMinTracks) {
+              const uint32_t slot = alpaka::atomicAdd(acc, heavyCells, 1u, alpaka::hierarchy::Blocks{});
+              ALPAKA_ASSERT_ACC(slot < heavyCellsCapacity);
+              heavyCells[1 + slot] = idx;
+            } else if (ntr >= 2) {
+              fastDupRemoverCell<false, kLengthFirst>(acc,
+                                                      cellTracksHisto->begin(idx),
+                                                      foundNtuplets,
+                                                      tracks_view,
+                                                      qualityScratch,
+                                                      ntr,
+                                                      0,
+                                                      1,
+                                                      reject,
+                                                      fastDupNSigma2,
+                                                      fastDupMaxChi2ForLengthFirst,
+                                                      fastDupMinHitsToKeepApart);
+            }
+          }
+        } else {
+          // GPU backends: most cells have fewer than two tracks, so with one cell per thread most threads of a warp
+          // would be idle while a few process their cells' tracks one after the other. Instead, each block takes
+          // kChunk consecutive cells and spreads the (cell, track) pairs of the light cells evenly over its threads;
+          // each pair runs the cooperative version of fastDupRemoverCell for one track of its cell. The demotions
+          // are atomicMin on qualityScratch, so the result does not depend on how the work is split.
+          constexpr uint32_t kChunk = 64;
+          assert((alpaka::getWorkDiv<alpaka::Block, alpaka::Threads>(acc)[0u] == kChunk));
+          auto &sCount = alpaka::declareSharedVar<uint32_t[kChunk], __COUNTER__>(acc);
+          auto &ws = alpaka::declareSharedVar<uint32_t[32], __COUNTER__>(acc);
+          uint32_t const t = alpaka::getIdx<alpaka::Block, alpaka::Threads>(acc)[0u];
+          uint32_t const nBlocks = alpaka::getWorkDiv<alpaka::Grid, alpaka::Blocks>(acc)[0u];
+          uint32_t const n = *nCells;
+          for (uint32_t first = alpaka::getIdx<alpaka::Grid, alpaka::Blocks>(acc)[0u] * kChunk; first < n;
+               first += nBlocks * kChunk) {
+            uint32_t count = 0;
+            if (first + t < n) {
+              const int ntr = static_cast<int>(cellTracksHisto->size(first + t));
+              if (ntr > kDupHeavyMinTracks) {
+                const uint32_t slot = alpaka::atomicAdd(acc, heavyCells, 1u, alpaka::hierarchy::Blocks{});
+                ALPAKA_ASSERT_ACC(slot < heavyCellsCapacity);
+                heavyCells[1 + slot] = first + t;
+              } else if (ntr >= 2) {
+                count = ntr;
+              }
+            }
+            sCount[t] = count;
+            alpaka::syncBlockThreads(acc);
+            cms::alpakatools::blockPrefixScan(acc, sCount, kChunk, ws);  // inclusive; ends with a barrier
+            uint32_t const total = sCount[kChunk - 1];
+            for (uint32_t pIndex = t; pIndex < total; pIndex += kChunk) {
+              uint32_t lo = 0, hi = kChunk - 1;
+              while (lo < hi) {
+                uint32_t const mid = (lo + hi) / 2;
+                if (sCount[mid] > pIndex)
+                  hi = mid;
+                else
+                  lo = mid + 1;
+              }
+              uint32_t const before = lo > 0 ? sCount[lo - 1] : 0u;
+              const int ntr = static_cast<int>(sCount[lo] - before);
+              const int i = static_cast<int>(pIndex - before);
+              fastDupRemoverCell<true, kLengthFirst>(acc,
+                                                     cellTracksHisto->begin(first + lo),
+                                                     foundNtuplets,
+                                                     tracks_view,
+                                                     qualityScratch,
+                                                     ntr,
+                                                     i,
+                                                     ntr,
+                                                     reject,
+                                                     fastDupNSigma2,
+                                                     fastDupMaxChi2ForLengthFirst,
+                                                     fastDupMinHitsToKeepApart);
+            }
+            alpaka::syncBlockThreads(acc);  // sCount is reused by the next chunk
           }
         }
       }
@@ -926,6 +985,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
       }
     };
 
+#ifdef CA_TRIPLET_DUMP
+    // Kernel_connect with one group of threads per outer cell, used only by the triplet-dump build, which
+    // fills a dump row for each triplet; the other builds use Kernel_connectBalanced on all the backends.
     template <typename TrackerTraits>
     class Kernel_connect {
     public:
@@ -1112,6 +1174,201 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
         }  // loop on outer cells
       }
     };
+#else
+    // Connect the cells into triplets. Each block takes kChunk consecutive outer cells at a time.
+    // On the GPU backends the work is balanced across the threads of the block: giving each outer cell a fixed
+    // group of threads that loops over its candidate inner cells leaves most threads of a warp waiting for the
+    // few cells with many candidates, as the number of candidates varies a lot from cell to cell. Instead the
+    // block counts the candidates of its outer cells and spreads the (outer cell, candidate) pairs evenly over
+    // its threads, with a prefix sum in shared memory to map a pair back to its outer cell.
+    // On the CPU backends a block has a single thread, which walks the outer cells of the chunk in order and
+    // their candidates in order, reading each outer cell once.
+    template <typename TrackerTraits>
+    class Kernel_connectBalanced {
+    public:
+      using HitsMultiView = caStructures::HitsViewT<TrackerTraits>;
+      static constexpr uint32_t kChunk = 128;  // outer cells per chunk = threads per block on the GPU backends
+
+      ALPAKA_FN_ACC void operator()(Acc1D const &acc,
+                                    cms::alpakatools::AtomicPairCounter *apc,  // just to zero them
+                                    HitsMultiView hh,
+                                    reco::CAGraphSoAConstView cc,
+                                    reco::CATripletCutsSoAConstView tripletCuts,
+                                    bool useTripletDNN,
+                                    float tripletDNNThreshold,
+                                    caStructures::CAPairSoAView cn,
+                                    CACell<TrackerTraits> *cells,
+                                    uint32_t const *nCells,
+                                    uint32_t *nTrips,
+                                    HitToCell const *__restrict__ outerHitHisto,
+                                    CellToCell *cellNeighborsHisto,
+                                    uint32_t *__restrict__ candidates,
+                                    uint32_t *__restrict__ nCandidates,
+                                    uint32_t maxCandidates) const {
+        if (cms::alpakatools::once_per_grid(acc)) {
+          *apc = 0;
+        }  // ready for next kernel
+
+        uint32_t const nBlocks = alpaka::getWorkDiv<alpaka::Grid, alpaka::Blocks>(acc)[0u];
+        uint32_t const n = *nCells;
+
+        if constexpr (alpaka::isSingleThreadAcc<Acc1D>) {
+          // one thread per block: walk the outer cells of each chunk, and the candidates of each cell, in order
+          for (uint32_t first = alpaka::getIdx<alpaka::Grid, alpaka::Blocks>(acc)[0u] * kChunk; first < n;
+               first += nBlocks * kChunk) {
+            uint32_t const last = std::min(first + kChunk, n);
+            for (uint32_t oCellIndex = first; oCellIndex < last; ++oCellIndex) {
+              auto &outerCell = cells[oCellIndex];
+              auto const middleHitId = outerCell.inner_hit_id() - hh.view(0).offsetBPIX2();
+              if (int(middleHitId) < 0) {
+                continue;
+              }
+              auto const *__restrict__ innerCells = outerHitHisto->begin(middleHitId);
+              uint32_t const count = outerHitHisto->size(middleHitId);
+              auto const outer = TripletCuts<TrackerTraits>::makeOuter(acc, hh, tripletCuts, outerCell);
+              for (uint32_t j = 0; j < count; ++j) {
+                connect(acc,
+                        hh,
+                        cc,
+                        tripletCuts,
+                        useTripletDNN,
+                        tripletDNNThreshold,
+                        cn,
+                        cells,
+                        nTrips,
+                        cellNeighborsHisto,
+                        candidates,
+                        nCandidates,
+                        maxCandidates,
+                        oCellIndex,
+                        outer,
+                        innerCells[j]);
+              }
+            }
+          }
+        } else {
+          assert((alpaka::getWorkDiv<alpaka::Block, alpaka::Threads>(acc)[0u] == kChunk));
+          auto &sCount = alpaka::declareSharedVar<uint32_t[kChunk], __COUNTER__>(acc);
+          auto &ws = alpaka::declareSharedVar<uint32_t[32], __COUNTER__>(acc);
+          uint32_t const t = alpaka::getIdx<alpaka::Block, alpaka::Threads>(acc)[0u];
+
+          // the loop bounds are the same for all the threads of a block, so the barriers below are safe
+          for (uint32_t first = alpaka::getIdx<alpaka::Grid, alpaka::Blocks>(acc)[0u] * kChunk; first < n;
+               first += nBlocks * kChunk) {
+            // count the candidate inner cells of each outer cell of the chunk
+            uint32_t count = 0;
+            if (first + t < n) {
+              auto const middleHitId = cells[first + t].inner_hit_id() - hh.view(0).offsetBPIX2();
+              if (int(middleHitId) >= 0) {
+                count = outerHitHisto->size(middleHitId);
+              }
+            }
+            sCount[t] = count;
+            alpaka::syncBlockThreads(acc);
+            cms::alpakatools::blockPrefixScan(acc, sCount, kChunk, ws);  // inclusive; ends with a barrier
+            uint32_t const total = sCount[kChunk - 1];
+
+            for (uint32_t p = t; p < total; p += kChunk) {
+              // the outer cell of pair p is the first slot whose inclusive count exceeds p
+              uint32_t lo = 0, hi = kChunk - 1;
+              while (lo < hi) {
+                uint32_t const mid = (lo + hi) / 2;
+                if (sCount[mid] > p)
+                  hi = mid;
+                else
+                  lo = mid + 1;
+              }
+              uint32_t const j = p - (lo > 0 ? sCount[lo - 1] : 0u);
+              uint32_t const oCellIndex = first + lo;
+              auto const middleHitId = cells[oCellIndex].inner_hit_id() - hh.view(0).offsetBPIX2();
+              auto const outer = TripletCuts<TrackerTraits>::makeOuter(acc, hh, tripletCuts, cells[oCellIndex]);
+              connect(acc,
+                      hh,
+                      cc,
+                      tripletCuts,
+                      useTripletDNN,
+                      tripletDNNThreshold,
+                      cn,
+                      cells,
+                      nTrips,
+                      cellNeighborsHisto,
+                      candidates,
+                      nCandidates,
+                      maxCandidates,
+                      oCellIndex,
+                      outer,
+                      outerHitHisto->begin(middleHitId)[j]);
+            }
+            alpaka::syncBlockThreads(acc);  // sCount is reused by the next chunk
+          }
+        }
+      }
+
+    private:
+      // apply the cuts to the triplet (inner cell, outer cell) and, if it is accepted, link the two cells
+      template <typename TOuter>
+      ALPAKA_FN_ACC ALPAKA_FN_INLINE static void connect(Acc1D const &acc,
+                                                         HitsMultiView const &hh,
+                                                         reco::CAGraphSoAConstView const &cc,
+                                                         reco::CATripletCutsSoAConstView const &tripletCuts,
+                                                         bool useTripletDNN,
+                                                         float tripletDNNThreshold,
+                                                         caStructures::CAPairSoAView &cn,
+                                                         CACell<TrackerTraits> *cells,
+                                                         uint32_t *nTrips,
+                                                         CellToCell *cellNeighborsHisto,
+                                                         uint32_t *__restrict__ candidates,
+                                                         uint32_t *__restrict__ nCandidates,
+                                                         uint32_t maxCandidates,
+                                                         uint32_t oCellIndex,
+                                                         TOuter const &outer,
+                                                         uint32_t iCellIndex) {
+        using Cell = CACell<TrackerTraits>;
+        auto &outerCell = cells[oCellIndex];
+        auto &innerCell = cells[iCellIndex];
+        float curvature = 0.f;
+
+        // deferred network evaluation, as in Kernel_connect
+        if constexpr (std::is_same_v<pixelTopology::Phase2OTVectorHits, TrackerTraits>) {
+          if (maxCandidates > 0) {
+            float curvatureCuts = 0.f;
+            if (!TripletCuts<TrackerTraits>::accept(
+                    acc, innerCell, outer, curvatureCuts, hh, tripletCuts, cc, false, tripletDNNThreshold)) {
+              return;
+            }
+            auto const c = alpaka::atomicAdd(acc, nCandidates, 1u, alpaka::hierarchy::Blocks{});
+            if (c < maxCandidates) {
+              candidates[2 * c] = iCellIndex;
+              candidates[2 * c + 1] = oCellIndex;
+              return;
+            }
+          }
+        }
+
+        if (!TripletCuts<TrackerTraits>::accept(
+                acc, innerCell, outer, curvature, hh, tripletCuts, cc, useTripletDNN, tripletDNNThreshold)) {
+          return;
+        }
+        uint32_t const maxTriplets = cn.metadata().size();
+        auto t_ind = alpaka::atomicAdd(acc, nTrips, 1u, alpaka::hierarchy::Blocks{});
+        if (t_ind >= maxTriplets) {
+#ifdef CA_WARNINGS
+          printf("Warning!!!! Too many cell->cell (triplets) associations (limit = %d)!\n", cn.metadata().size());
+#endif
+          alpaka::atomicSub(acc, nTrips, 1u, alpaka::hierarchy::Blocks{});
+          return;
+        }
+        if (iCellIndex < cellNeighborsHisto->nOnes()) {
+          cellNeighborsHisto->count(acc, iCellIndex);
+        }
+        auto const skips = cc[outerCell.layerPairId()].skipsLayers();
+        cn[t_ind].inner() = iCellIndex;
+        cn[t_ind].outer() = oCellIndex | (skips ? caStructures::kSkipsLayerFlag : 0u);
+        outerCell.setStatusBits(Cell::StatusBit::kUsed);
+        innerCell.setStatusBits(Cell::StatusBit::kUsed);
+      }
+    };
+#endif
 
     // Second half of the deferred triplet evaluation (see Kernel_connect): re-applies the full accept(),
     // cut ladder and network, to each queued pair and links the accepted ones exactly as Kernel_connect
@@ -1213,6 +1470,173 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
       }
     };
 
+    // Collect the cells from which Kernel_find_ntuplets starts a search (same conditions as before: not killed,
+    // with at least one neighbour, on a starting layer pair, with the innermost hit within startMaxInnerR), so that
+    // the search kernel runs only on them and its warps are not mostly made of threads that exit at once.
+    template <typename TrackerTraits>
+    class Kernel_select_starts {
+    public:
+      using HitsMultiView = caStructures::HitsViewT<TrackerTraits>;
+
+      ALPAKA_FN_ACC void operator()(Acc1D const &acc,
+                                    HitsMultiView hh,
+                                    const ::reco::CAGraphSoAConstView &cc,
+                                    const ::reco::CANtupletCutsSoAConstView &ntupletCuts,
+                                    CellToCell const *__restrict__ cellNeighborsHisto,
+                                    CACell<TrackerTraits> const *__restrict__ cells,
+                                    uint32_t const *nCells,
+                                    uint32_t *__restrict__ starts,
+                                    uint32_t *nStarts) const {
+        for (auto idx : cms::alpakatools::uniform_elements(acc, (*nCells))) {
+          auto const &thisCell = cells[idx];
+
+          // cut by earlyFishbone
+          if (thisCell.isKilled())
+            continue;
+
+          // we require at least three hits
+          if (cellNeighborsHisto->size(idx) == 0)
+            continue;
+
+          // check if the layer pair of the cell is among the set of starting pairs
+          if (not cc[thisCell.layerPairId()].startingPair())
+            continue;
+
+          // check if the most inner hit does not fulfill the starting requirement
+          if (thisCell.inner_r(hh) > ntupletCuts[thisCell.innerLayer(cc)].startMaxInnerR())
+            continue;
+
+          auto slot = alpaka::atomicAdd(acc, nStarts, 1u, alpaka::hierarchy::Blocks{});
+          starts[slot] = idx;
+        }
+      }
+    };
+
+    // One depth of the level-by-level ntuplet search (GPU backends, see CACell::expand_cell). The nodes of depth 0
+    // are the starting cells starts[0..nStarts); those of depth L >= 1 are stored from base(L) = sum of levelCount[1..L)
+    // in nodeCell/nodeParent/nodeCurvature (the parent of a depth-1 node is its index in starts). A node that does
+    // not fit in the storage (capacity) is searched at once, depth first, by the thread that finds it.
+    template <typename TrackerTraits>
+    class Kernel_find_ntuplets_level {
+    public:
+      using HitsMultiView = caStructures::HitsViewT<TrackerTraits>;
+      static constexpr uint32_t kNodesPerCell = 1;  // node storage of the level-by-level search, per cell
+
+      ALPAKA_FN_ACC void operator()(Acc1D const &acc,
+                                    HitsMultiView hh,
+                                    const ::reco::CAGraphSoAConstView &cc,
+                                    const ::reco::CANtupletCutsSoAConstView &ntupletCuts,
+                                    TkSoAView tracks_view,
+                                    HitContainer *foundNtuplets,
+                                    CellToCell const *__restrict__ cellNeighborsHisto,
+                                    CellToTrack *cellTracksHisto,
+                                    caStructures::CAPairSoAView ct,
+                                    CACell<TrackerTraits> *__restrict__ cells,
+                                    uint32_t *nCellTracks,
+                                    uint32_t const *__restrict__ starts,
+                                    uint32_t const *nStarts,
+                                    uint32_t *__restrict__ nodeCell,
+                                    uint32_t *__restrict__ nodeParent,
+                                    float *__restrict__ nodeCurvature,
+                                    uint32_t *levelCount,
+                                    uint32_t capacity,
+                                    int level,
+                                    cms::alpakatools::AtomicPairCounter *apc,
+                                    AlgoParams const &params) const {
+        using Cell = CACell<TrackerTraits>;
+        constexpr int maxDepth = TrackerTraits::maxLayersPerTrack - 1;
+        uint32_t base = 0;
+        for (int l = 1; l < level; ++l)
+          base += levelCount[l];
+        uint32_t const nextBase = base + (level >= 1 ? levelCount[level] : 0u);
+        uint32_t const n = (level == 0) ? *nStarts : levelCount[level];
+        for (uint32_t k : cms::alpakatools::uniform_elements(acc, n)) {
+          uint32_t const node = base + k;
+          if (level >= 1 && node >= capacity)
+            continue;  // searched depth first when it was found
+          // the path of cells to this node
+          uint32_t path[maxDepth];
+          if (level == 0) {
+            path[0] = starts[k];
+          } else {
+            path[level] = nodeCell[node];
+            uint32_t p = node;
+            for (int l = level; l >= 1; --l) {
+              uint32_t const parent = nodeParent[p];
+              if (l == 1) {
+                path[0] = starts[parent];
+              } else {
+                path[l - 1] = nodeCell[parent];
+                p = parent;
+              }
+            }
+          }
+          float const curvature = (level == 0) ? Cell::kUninitializeCurvature : nodeCurvature[node];
+          typename Cell::hindex_type hits[TrackerTraits::maxHitsOnTrack];
+          bool const found = Cell::template expand_cell<maxDepth>(
+              hh,
+              ntupletCuts,
+              cc,
+              cells,
+              cellNeighborsHisto,
+              path[level],
+              level,
+              curvature,
+              [&](uint32_t child, float childCurvature) {
+                uint32_t const g =
+                    nextBase + alpaka::atomicAdd(acc, &levelCount[level + 1], 1u, alpaka::hierarchy::Blocks{});
+                if (g < capacity) {
+                  nodeCell[g] = child;
+                  nodeParent[g] = (level == 0) ? k : node;
+                  nodeCurvature[g] = childCurvature;
+                } else {
+                  typename Cell::TmpTuple stack;
+                  stack.reset();
+                  Cell::template find_ntuplets_from_prefix<maxDepth>(acc,
+                                                                     hh,
+                                                                     ntupletCuts,
+                                                                     cc,
+                                                                     cells,
+                                                                     *foundNtuplets,
+                                                                     cellNeighborsHisto,
+                                                                     cellTracksHisto,
+                                                                     nCellTracks,
+                                                                     ct,
+                                                                     *apc,
+                                                                     tracks_view.quality().data(),
+                                                                     tracks_view.nLayers().data(),
+                                                                     tracks_view.pt().data(),
+                                                                     stack,
+                                                                     hits,
+                                                                     params.minHitsPerNtuplet_,
+                                                                     path,
+                                                                     level + 1,
+                                                                     child,
+                                                                     childCurvature);
+                }
+              });
+          if (not found) {
+            Cell::save_ntuplet(acc,
+                               hh,
+                               cells,
+                               *foundNtuplets,
+                               cellTracksHisto,
+                               nCellTracks,
+                               ct,
+                               *apc,
+                               tracks_view.quality().data(),
+                               tracks_view.nLayers().data(),
+                               tracks_view.pt().data(),
+                               path,
+                               level + 1,
+                               curvature,
+                               hits,
+                               params.minHitsPerNtuplet_);
+          }
+        }
+      }
+    };
+
     template <typename TrackerTraits>
     class Kernel_find_ntuplets {
     public:
@@ -1231,74 +1655,49 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
                                     uint32_t *nCellTracks,
                                     uint32_t const *nTriplets,
                                     uint32_t const *nCells,
+                                    uint32_t const *__restrict__ starts,
+                                    uint32_t const *nStarts,
                                     cms::alpakatools::AtomicPairCounter *apc,
                                     AlgoParams const &params) const {
         using Cell = CACell<TrackerTraits>;
 
 #ifdef GPU_DEBUG
         if (cms::alpakatools::once_per_grid(acc))
-          printf("starting producing ntuplets from %d cells and %d triplets \n", *nCells, *nTriplets);
+          printf("starting producing ntuplets from %d cells (%d starting) and %d triplets \n",
+                 *nCells,
+                 *nStarts,
+                 *nTriplets);
 #endif
 
-        for (auto idx : cms::alpakatools::uniform_elements(acc, (*nCells))) {
+        // only the starting cells selected by Kernel_select_starts
+        for (auto i : cms::alpakatools::uniform_elements(acc, (*nStarts))) {
+          auto const idx = starts[i];
           auto const &thisCell = cells[idx];
-
-          // cut by earlyFishbone
-          if (thisCell.isKilled())
-            continue;
-
-          // we require at least three hits
-          if (cellNeighborsHisto->size(idx) == 0)
-            continue;
-
-          // check if the layer pair of the cell is among the set of starting pairs
-          auto pid = thisCell.layerPairId();
-          bool doit = cc[pid].startingPair();
-
-          // check if the most inner hit does not fulfill the starting requirement
-          auto lid = thisCell.innerLayer(cc);
-          if (thisCell.inner_r(hh) > ntupletCuts[lid].startMaxInnerR()) {
-            doit = false;
-          }
-
           constexpr uint32_t maxDepth = TrackerTraits::maxLayersPerTrack - 1;
-#ifdef CA_DEBUG
-          printf(
-              "LayerPairId %d and inner layer %d doit ? %d From cell %d with nNeighbors = %d and innerR=%f < "
-              "maxInnerR=%f ?\n",
-              pid,
-              lid,
-              doit,
-              idx,
-              cellNeighborsHisto->size(idx),
-              thisCell.inner_r(hh),
-              ntupletCuts[lid].startMaxInnerR());
-#endif
-
-          if (doit) {
+          {
             typename Cell::TmpTuple stack;
             // Per-thread buffer that find_ntuplets fills when it saves an ntuplet. Declared here, not inside the
             // recursive (fully inlined) find_ntuplets, so the stack holds one copy per thread, not one per depth.
             typename Cell::hindex_type hits[TrackerTraits::maxHitsOnTrack];
 
             stack.reset();
-            thisCell.template find_ntuplets<maxDepth>(acc,
-                                                      hh,
-                                                      ntupletCuts,
-                                                      cc,
-                                                      cells,
-                                                      *foundNtuplets,
-                                                      cellNeighborsHisto,
-                                                      cellTracksHisto,
-                                                      nCellTracks,
-                                                      ct,
-                                                      *apc,
-                                                      tracks_view.quality().data(),
-                                                      tracks_view.nLayers().data(),
-                                                      tracks_view.pt().data(),
-                                                      stack,
-                                                      hits,
-                                                      params.minHitsPerNtuplet_);
+            thisCell.template find_ntuplets_iterative<maxDepth>(acc,
+                                                                hh,
+                                                                ntupletCuts,
+                                                                cc,
+                                                                cells,
+                                                                *foundNtuplets,
+                                                                cellNeighborsHisto,
+                                                                cellTracksHisto,
+                                                                nCellTracks,
+                                                                ct,
+                                                                *apc,
+                                                                tracks_view.quality().data(),
+                                                                tracks_view.nLayers().data(),
+                                                                tracks_view.pt().data(),
+                                                                stack,
+                                                                hits,
+                                                                params.minHitsPerNtuplet_);
             ALPAKA_ASSERT_ACC(stack.empty());
           }
         }
@@ -3082,9 +3481,6 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
     }
     assert(numberOfBlocks < 65536);
     assert(blockSize > 0 && 0 == blockSize % 16);
-    const Vec2D blks{numberOfBlocks, 1u};
-    const Vec2D thrs{blockSize, stride};
-    const auto kernelConnectWorkDiv = cms::alpakatools::make_workdiv<Acc2D>(blks, thrs);
 
     // Queue for the deferred triplet-network evaluation (the network exists for vector hits only; GPU
     // backends only, the serial backend keeps the inline evaluation and so its visit order). The pairs
@@ -3105,27 +3501,57 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
     }
 #endif
 
-    alpaka::exec<Acc2D>(queue,
-                        kernelConnectWorkDiv,
-                        Kernel_connect<TrackerTraits>{},
-                        this->device_hitTuple_apc_,  // needed only to be reset, ready for next kernel
-                        hh,
-                        cc,
-                        tripletCuts,
-                        this->m_params.algoParams_.useTripletDNN_,
-                        this->m_params.algoParams_.tripletDNNThreshold_,
-#ifdef CA_TRIPLET_DUMP
-                        this->device_tripletDump_->view(),
+#ifndef CA_TRIPLET_DUMP
+    {
+      // kChunk threads per block on the GPU backends, one thread with kChunk elements on the CPU backends
+      constexpr uint32_t kChunk = Kernel_connectBalanced<TrackerTraits>::kChunk;
+      auto const connectWorkDiv =
+          cms::alpakatools::make_workdiv<Acc1D>(cms::alpakatools::divide_up_by(launchCells, kChunk), kChunk);
+      alpaka::exec<Acc1D>(queue,
+                          connectWorkDiv,
+                          Kernel_connectBalanced<TrackerTraits>{},
+                          this->device_hitTuple_apc_,  // needed only to be reset, ready for next kernel
+                          hh,
+                          cc,
+                          tripletCuts,
+                          this->m_params.algoParams_.useTripletDNN_,
+                          this->m_params.algoParams_.tripletDNNThreshold_,
+                          this->deviceTriplets_->view(),
+                          this->device_simpleCells_->data(),
+                          this->device_nCells_->data(),
+                          this->device_nTriplets_->data(),
+                          this->device_hitToCell_->data(),
+                          this->device_cellToNeighbors_->data(),
+                          candidates ? candidates->data() : nullptr,
+                          nCandidates ? nCandidates->data() : nullptr,
+                          maxCandidates);
+    }
+#else
+    {
+      const Vec2D blks{numberOfBlocks, 1u};
+      const Vec2D thrs{blockSize, stride};
+      const auto kernelConnectWorkDiv = cms::alpakatools::make_workdiv<Acc2D>(blks, thrs);
+      alpaka::exec<Acc2D>(queue,
+                          kernelConnectWorkDiv,
+                          Kernel_connect<TrackerTraits>{},
+                          this->device_hitTuple_apc_,  // needed only to be reset, ready for next kernel
+                          hh,
+                          cc,
+                          tripletCuts,
+                          this->m_params.algoParams_.useTripletDNN_,
+                          this->m_params.algoParams_.tripletDNNThreshold_,
+                          this->device_tripletDump_->view(),
+                          this->deviceTriplets_->view(),
+                          this->device_simpleCells_->data(),
+                          this->device_nCells_->data(),
+                          this->device_nTriplets_->data(),
+                          this->device_hitToCell_->data(),
+                          this->device_cellToNeighbors_->data(),
+                          candidates ? candidates->data() : nullptr,
+                          nCandidates ? nCandidates->data() : nullptr,
+                          maxCandidates);
+    }
 #endif
-                        this->deviceTriplets_->view(),
-                        this->device_simpleCells_->data(),
-                        this->device_nCells_->data(),
-                        this->device_nTriplets_->data(),
-                        this->device_hitToCell_->data(),
-                        this->device_cellToNeighbors_->data(),
-                        candidates ? candidates->data() : nullptr,
-                        nCandidates ? nCandidates->data() : nullptr,
-                        maxCandidates);
 
 #ifndef CA_TRIPLET_DUMP
     // A dump build evaluates every triplet inline (no queue above), so it has no deferred launch.
@@ -3218,26 +3644,87 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
 #endif
     }
 
-    blockSize = 64;
+    // compact the starting cells of the ntuplet search, then search only from them
+    auto starts = cms::alpakatools::make_device_buffer<uint32_t[]>(queue, std::max<uint32_t>(launchCells, 1u));
+    auto nStarts = cms::alpakatools::make_device_buffer<uint32_t>(queue);
+    alpaka::memset(queue, nStarts, 0);
+    blockSize = 256;
     numberOfBlocks = cms::alpakatools::divide_up_by(launchCells, blockSize);
     workDiv1D = cms::alpakatools::make_workdiv<Acc1D>(numberOfBlocks, blockSize);
     alpaka::exec<Acc1D>(queue,
                         workDiv1D,
-                        Kernel_find_ntuplets<TrackerTraits>{},
+                        Kernel_select_starts<TrackerTraits>{},
                         hh,
                         cc,
                         ntupletCuts,
-                        tracks_view,
-                        this->device_hitContainer_->data(),
                         this->device_cellToNeighbors_->data(),
-                        this->device_cellToTracks_->data(),
-                        this->deviceTracksCells_->view(),
                         this->device_simpleCells_->data(),
-                        this->device_nCellTracks_->data(),
-                        this->device_nTriplets_->data(),
                         this->device_nCells_->data(),
-                        this->device_hitTuple_apc_,
-                        this->m_params.algoParams_);
+                        starts.data(),
+                        nStarts.data());
+
+    if constexpr (not alpaka::isSingleThreadAcc<Acc1D>) {
+      // level-by-level search: one launch per depth, over the nodes of that depth
+      constexpr int maxDepth = TrackerTraits::maxLayersPerTrack - 1;
+      uint32_t const nodeCapacity =
+          std::max<uint32_t>(Kernel_find_ntuplets_level<TrackerTraits>::kNodesPerCell * launchCells, 1u);
+      auto nodeCell = cms::alpakatools::make_device_buffer<uint32_t[]>(queue, nodeCapacity);
+      auto nodeParent = cms::alpakatools::make_device_buffer<uint32_t[]>(queue, nodeCapacity);
+      auto nodeCurvature = cms::alpakatools::make_device_buffer<float[]>(queue, nodeCapacity);
+      auto levelCount = cms::alpakatools::make_device_buffer<uint32_t[]>(queue, maxDepth + 1);
+      alpaka::memset(queue, levelCount, 0);
+      blockSize = 128;
+      numberOfBlocks = std::min<uint32_t>(cms::alpakatools::divide_up_by(launchCells, blockSize), 4096u);
+      workDiv1D = cms::alpakatools::make_workdiv<Acc1D>(numberOfBlocks, blockSize);
+      for (int level = 0; level < maxDepth; ++level) {
+        alpaka::exec<Acc1D>(queue,
+                            workDiv1D,
+                            Kernel_find_ntuplets_level<TrackerTraits>{},
+                            hh,
+                            cc,
+                            ntupletCuts,
+                            tracks_view,
+                            this->device_hitContainer_->data(),
+                            this->device_cellToNeighbors_->data(),
+                            this->device_cellToTracks_->data(),
+                            this->deviceTracksCells_->view(),
+                            this->device_simpleCells_->data(),
+                            this->device_nCellTracks_->data(),
+                            starts.data(),
+                            nStarts.data(),
+                            nodeCell.data(),
+                            nodeParent.data(),
+                            nodeCurvature.data(),
+                            levelCount.data(),
+                            nodeCapacity,
+                            level,
+                            this->device_hitTuple_apc_,
+                            this->m_params.algoParams_);
+      }
+    } else {
+      blockSize = 64;
+      numberOfBlocks = cms::alpakatools::divide_up_by(launchCells, blockSize);
+      workDiv1D = cms::alpakatools::make_workdiv<Acc1D>(numberOfBlocks, blockSize);
+      alpaka::exec<Acc1D>(queue,
+                          workDiv1D,
+                          Kernel_find_ntuplets<TrackerTraits>{},
+                          hh,
+                          cc,
+                          ntupletCuts,
+                          tracks_view,
+                          this->device_hitContainer_->data(),
+                          this->device_cellToNeighbors_->data(),
+                          this->device_cellToTracks_->data(),
+                          this->deviceTracksCells_->view(),
+                          this->device_simpleCells_->data(),
+                          this->device_nCellTracks_->data(),
+                          this->device_nTriplets_->data(),
+                          this->device_nCells_->data(),
+                          starts.data(),
+                          nStarts.data(),
+                          this->device_hitTuple_apc_,
+                          this->m_params.algoParams_);
+    }
 
 #ifdef GPU_DEBUG
     alpaka::wait(queue);
