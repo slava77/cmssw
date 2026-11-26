@@ -816,6 +816,9 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
       }
     };
 
+#ifdef CA_TRIPLET_DUMP
+    // Kernel_connect with one group of threads per outer cell, used only by the triplet-dump build, which
+    // fills a dump row for each triplet; the other builds use Kernel_connectBalanced on all the backends.
     template <typename TrackerTraits>
     class Kernel_connect {
     public:
@@ -1002,6 +1005,201 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
         }  // loop on outer cells
       }
     };
+#else
+    // Connect the cells into triplets. Each block takes kChunk consecutive outer cells at a time.
+    // On the GPU backends the work is balanced across the threads of the block: giving each outer cell a fixed
+    // group of threads that loops over its candidate inner cells leaves most threads of a warp waiting for the
+    // few cells with many candidates, as the number of candidates varies a lot from cell to cell. Instead the
+    // block counts the candidates of its outer cells and spreads the (outer cell, candidate) pairs evenly over
+    // its threads, with a prefix sum in shared memory to map a pair back to its outer cell.
+    // On the CPU backends a block has a single thread, which walks the outer cells of the chunk in order and
+    // their candidates in order, reading each outer cell once.
+    template <typename TrackerTraits>
+    class Kernel_connectBalanced {
+    public:
+      using HitsMultiView = caStructures::HitsViewT<TrackerTraits>;
+      static constexpr uint32_t kChunk = 128;  // outer cells per chunk = threads per block on the GPU backends
+
+      ALPAKA_FN_ACC void operator()(Acc1D const &acc,
+                                    cms::alpakatools::AtomicPairCounter *apc,  // just to zero them
+                                    HitsMultiView hh,
+                                    reco::CAGraphSoAConstView cc,
+                                    reco::CATripletCutsSoAConstView tripletCuts,
+                                    bool useTripletDNN,
+                                    float tripletDNNThreshold,
+                                    caStructures::CAPairSoAView cn,
+                                    CACell<TrackerTraits> *cells,
+                                    uint32_t const *nCells,
+                                    uint32_t *nTrips,
+                                    HitToCell const *__restrict__ outerHitHisto,
+                                    CellToCell *cellNeighborsHisto,
+                                    uint32_t *__restrict__ candidates,
+                                    uint32_t *__restrict__ nCandidates,
+                                    uint32_t maxCandidates) const {
+        if (cms::alpakatools::once_per_grid(acc)) {
+          *apc = 0;
+        }  // ready for next kernel
+
+        uint32_t const nBlocks = alpaka::getWorkDiv<alpaka::Grid, alpaka::Blocks>(acc)[0u];
+        uint32_t const n = *nCells;
+
+        if constexpr (alpaka::isSingleThreadAcc<Acc1D>) {
+          // one thread per block: walk the outer cells of each chunk, and the candidates of each cell, in order
+          for (uint32_t first = alpaka::getIdx<alpaka::Grid, alpaka::Blocks>(acc)[0u] * kChunk; first < n;
+               first += nBlocks * kChunk) {
+            uint32_t const last = std::min(first + kChunk, n);
+            for (uint32_t oCellIndex = first; oCellIndex < last; ++oCellIndex) {
+              auto &outerCell = cells[oCellIndex];
+              auto const middleHitId = outerCell.inner_hit_id() - hh.view(0).offsetBPIX2();
+              if (int(middleHitId) < 0) {
+                continue;
+              }
+              auto const *__restrict__ innerCells = outerHitHisto->begin(middleHitId);
+              uint32_t const count = outerHitHisto->size(middleHitId);
+              auto const outer = TripletCuts<TrackerTraits>::makeOuter(acc, hh, tripletCuts, outerCell);
+              for (uint32_t j = 0; j < count; ++j) {
+                connect(acc,
+                        hh,
+                        cc,
+                        tripletCuts,
+                        useTripletDNN,
+                        tripletDNNThreshold,
+                        cn,
+                        cells,
+                        nTrips,
+                        cellNeighborsHisto,
+                        candidates,
+                        nCandidates,
+                        maxCandidates,
+                        oCellIndex,
+                        outer,
+                        innerCells[j]);
+              }
+            }
+          }
+        } else {
+          assert((alpaka::getWorkDiv<alpaka::Block, alpaka::Threads>(acc)[0u] == kChunk));
+          auto &sCount = alpaka::declareSharedVar<uint32_t[kChunk], __COUNTER__>(acc);
+          auto &ws = alpaka::declareSharedVar<uint32_t[32], __COUNTER__>(acc);
+          uint32_t const t = alpaka::getIdx<alpaka::Block, alpaka::Threads>(acc)[0u];
+
+          // the loop bounds are the same for all the threads of a block, so the barriers below are safe
+          for (uint32_t first = alpaka::getIdx<alpaka::Grid, alpaka::Blocks>(acc)[0u] * kChunk; first < n;
+               first += nBlocks * kChunk) {
+            // count the candidate inner cells of each outer cell of the chunk
+            uint32_t count = 0;
+            if (first + t < n) {
+              auto const middleHitId = cells[first + t].inner_hit_id() - hh.view(0).offsetBPIX2();
+              if (int(middleHitId) >= 0) {
+                count = outerHitHisto->size(middleHitId);
+              }
+            }
+            sCount[t] = count;
+            alpaka::syncBlockThreads(acc);
+            cms::alpakatools::blockPrefixScan(acc, sCount, kChunk, ws);  // inclusive; ends with a barrier
+            uint32_t const total = sCount[kChunk - 1];
+
+            for (uint32_t p = t; p < total; p += kChunk) {
+              // the outer cell of pair p is the first slot whose inclusive count exceeds p
+              uint32_t lo = 0, hi = kChunk - 1;
+              while (lo < hi) {
+                uint32_t const mid = (lo + hi) / 2;
+                if (sCount[mid] > p)
+                  hi = mid;
+                else
+                  lo = mid + 1;
+              }
+              uint32_t const j = p - (lo > 0 ? sCount[lo - 1] : 0u);
+              uint32_t const oCellIndex = first + lo;
+              auto const middleHitId = cells[oCellIndex].inner_hit_id() - hh.view(0).offsetBPIX2();
+              auto const outer = TripletCuts<TrackerTraits>::makeOuter(acc, hh, tripletCuts, cells[oCellIndex]);
+              connect(acc,
+                      hh,
+                      cc,
+                      tripletCuts,
+                      useTripletDNN,
+                      tripletDNNThreshold,
+                      cn,
+                      cells,
+                      nTrips,
+                      cellNeighborsHisto,
+                      candidates,
+                      nCandidates,
+                      maxCandidates,
+                      oCellIndex,
+                      outer,
+                      outerHitHisto->begin(middleHitId)[j]);
+            }
+            alpaka::syncBlockThreads(acc);  // sCount is reused by the next chunk
+          }
+        }
+      }
+
+    private:
+      // apply the cuts to the triplet (inner cell, outer cell) and, if it is accepted, link the two cells
+      template <typename TOuter>
+      ALPAKA_FN_ACC ALPAKA_FN_INLINE static void connect(Acc1D const &acc,
+                                                         HitsMultiView const &hh,
+                                                         reco::CAGraphSoAConstView const &cc,
+                                                         reco::CATripletCutsSoAConstView const &tripletCuts,
+                                                         bool useTripletDNN,
+                                                         float tripletDNNThreshold,
+                                                         caStructures::CAPairSoAView &cn,
+                                                         CACell<TrackerTraits> *cells,
+                                                         uint32_t *nTrips,
+                                                         CellToCell *cellNeighborsHisto,
+                                                         uint32_t *__restrict__ candidates,
+                                                         uint32_t *__restrict__ nCandidates,
+                                                         uint32_t maxCandidates,
+                                                         uint32_t oCellIndex,
+                                                         TOuter const &outer,
+                                                         uint32_t iCellIndex) {
+        using Cell = CACell<TrackerTraits>;
+        auto &outerCell = cells[oCellIndex];
+        auto &innerCell = cells[iCellIndex];
+        float curvature = 0.f;
+
+        // deferred network evaluation, as in Kernel_connect
+        if constexpr (std::is_same_v<pixelTopology::Phase2OTVectorHits, TrackerTraits>) {
+          if (maxCandidates > 0) {
+            float curvatureCuts = 0.f;
+            if (!TripletCuts<TrackerTraits>::accept(
+                    acc, innerCell, outer, curvatureCuts, hh, tripletCuts, cc, false, tripletDNNThreshold)) {
+              return;
+            }
+            auto const c = alpaka::atomicAdd(acc, nCandidates, 1u, alpaka::hierarchy::Blocks{});
+            if (c < maxCandidates) {
+              candidates[2 * c] = iCellIndex;
+              candidates[2 * c + 1] = oCellIndex;
+              return;
+            }
+          }
+        }
+
+        if (!TripletCuts<TrackerTraits>::accept(
+                acc, innerCell, outer, curvature, hh, tripletCuts, cc, useTripletDNN, tripletDNNThreshold)) {
+          return;
+        }
+        uint32_t const maxTriplets = cn.metadata().size();
+        auto t_ind = alpaka::atomicAdd(acc, nTrips, 1u, alpaka::hierarchy::Blocks{});
+        if (t_ind >= maxTriplets) {
+#ifdef CA_WARNINGS
+          printf("Warning!!!! Too many cell->cell (triplets) associations (limit = %d)!\n", cn.metadata().size());
+#endif
+          alpaka::atomicSub(acc, nTrips, 1u, alpaka::hierarchy::Blocks{});
+          return;
+        }
+        if (iCellIndex < cellNeighborsHisto->nOnes()) {
+          cellNeighborsHisto->count(acc, iCellIndex);
+        }
+        auto const skips = cc[outerCell.layerPairId()].skipsLayers();
+        cn[t_ind].inner() = iCellIndex;
+        cn[t_ind].outer() = oCellIndex | (skips ? caStructures::kSkipsLayerFlag : 0u);
+        outerCell.setStatusBits(Cell::StatusBit::kUsed);
+        innerCell.setStatusBits(Cell::StatusBit::kUsed);
+      }
+    };
+#endif
 
     // Second half of the deferred triplet evaluation (see Kernel_connect): re-applies the full accept(),
     // cut ladder and network, to each queued pair and links the accepted ones exactly as Kernel_connect
@@ -3007,9 +3205,6 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
     }
     assert(numberOfBlocks < 65536);
     assert(blockSize > 0 && 0 == blockSize % 16);
-    const Vec2D blks{numberOfBlocks, 1u};
-    const Vec2D thrs{blockSize, stride};
-    const auto kernelConnectWorkDiv = cms::alpakatools::make_workdiv<Acc2D>(blks, thrs);
 
     // Queue for the deferred triplet-network evaluation (the network exists for vector hits only; GPU
     // backends only, the serial backend keeps the inline evaluation and so its visit order). The pairs
@@ -3030,27 +3225,57 @@ namespace ALPAKA_ACCELERATOR_NAMESPACE {
     }
 #endif
 
-    alpaka::exec<Acc2D>(queue,
-                        kernelConnectWorkDiv,
-                        Kernel_connect<TrackerTraits>{},
-                        this->device_hitTuple_apc_,  // needed only to be reset, ready for next kernel
-                        hh,
-                        cc,
-                        tripletCuts,
-                        this->m_params.algoParams_.useTripletDNN_,
-                        this->m_params.algoParams_.tripletDNNThreshold_,
-#ifdef CA_TRIPLET_DUMP
-                        this->device_tripletDump_->view(),
+#ifndef CA_TRIPLET_DUMP
+    {
+      // kChunk threads per block on the GPU backends, one thread with kChunk elements on the CPU backends
+      constexpr uint32_t kChunk = Kernel_connectBalanced<TrackerTraits>::kChunk;
+      auto const connectWorkDiv =
+          cms::alpakatools::make_workdiv<Acc1D>(cms::alpakatools::divide_up_by(launchCells, kChunk), kChunk);
+      alpaka::exec<Acc1D>(queue,
+                          connectWorkDiv,
+                          Kernel_connectBalanced<TrackerTraits>{},
+                          this->device_hitTuple_apc_,  // needed only to be reset, ready for next kernel
+                          hh,
+                          cc,
+                          tripletCuts,
+                          this->m_params.algoParams_.useTripletDNN_,
+                          this->m_params.algoParams_.tripletDNNThreshold_,
+                          this->deviceTriplets_->view(),
+                          this->device_simpleCells_->data(),
+                          this->device_nCells_->data(),
+                          this->device_nTriplets_->data(),
+                          this->device_hitToCell_->data(),
+                          this->device_cellToNeighbors_->data(),
+                          candidates ? candidates->data() : nullptr,
+                          nCandidates ? nCandidates->data() : nullptr,
+                          maxCandidates);
+    }
+#else
+    {
+      const Vec2D blks{numberOfBlocks, 1u};
+      const Vec2D thrs{blockSize, stride};
+      const auto kernelConnectWorkDiv = cms::alpakatools::make_workdiv<Acc2D>(blks, thrs);
+      alpaka::exec<Acc2D>(queue,
+                          kernelConnectWorkDiv,
+                          Kernel_connect<TrackerTraits>{},
+                          this->device_hitTuple_apc_,  // needed only to be reset, ready for next kernel
+                          hh,
+                          cc,
+                          tripletCuts,
+                          this->m_params.algoParams_.useTripletDNN_,
+                          this->m_params.algoParams_.tripletDNNThreshold_,
+                          this->device_tripletDump_->view(),
+                          this->deviceTriplets_->view(),
+                          this->device_simpleCells_->data(),
+                          this->device_nCells_->data(),
+                          this->device_nTriplets_->data(),
+                          this->device_hitToCell_->data(),
+                          this->device_cellToNeighbors_->data(),
+                          candidates ? candidates->data() : nullptr,
+                          nCandidates ? nCandidates->data() : nullptr,
+                          maxCandidates);
+    }
 #endif
-                        this->deviceTriplets_->view(),
-                        this->device_simpleCells_->data(),
-                        this->device_nCells_->data(),
-                        this->device_nTriplets_->data(),
-                        this->device_hitToCell_->data(),
-                        this->device_cellToNeighbors_->data(),
-                        candidates ? candidates->data() : nullptr,
-                        nCandidates ? nCandidates->data() : nullptr,
-                        maxCandidates);
 
 #ifndef CA_TRIPLET_DUMP
     // A dump build evaluates every triplet inline (no queue above), so it has no deferred launch.
