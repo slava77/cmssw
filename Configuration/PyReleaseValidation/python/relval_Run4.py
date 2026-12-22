@@ -40,7 +40,7 @@ numWFIB.extend([36834.0]) #Run4D121
 #Additional sample for short matrix and IB
 #Default Phase-2 Det NoPU
 numWFIB.extend([prefixDet+34.911]) #DD4hep XML
-numWFIB.extend([prefixDet+34.702]) #mkFit tracking (initialStep)
+numWFIB.extend([prefixDet+34.702]) #CKF final fit in place of the mkFit final fit
 numWFIB.extend([prefixDet+34.5])   #pixelTrackingOnly
 numWFIB.extend([prefixDet+34.9])   #vector hits
 numWFIB.extend([prefixDet+34.402]) #Alpaka local reconstruction offloaded on device (GPU if available)

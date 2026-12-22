@@ -51,7 +51,7 @@ The offsets currently in use are:
 * 0.601: HLT as separate step
 * 0.7: trackingMkFit modifier
 * 0.701: DisplacedRegionalStep tracking iteration for Run-3
-* 0.702: trackingMkFit modifier for Phase-2 (initialStep only)
+* 0.702: trackingCKFFit modifier for Phase-2 (CKF final fit in place of the mkFit final fit)
 * 0.711: LST+mkFit tracking (Phase-2 only), initialStep+HighPtTripletStep only, on CPU
 * 0.712: LST+mkFit tracking (Phase-2 only), initialStep+HighPtTripletStep only, on GPU (if available)
 * 0.713: LST+mkFit tracking (Phase-2 only), initialStep+HighPtTripletStep only, on GPU (if available), CPU vs. GPU

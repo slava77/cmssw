@@ -523,13 +523,13 @@ upgradeWFs['trackingMkFit'].step3 = {
     '--procModifiers': 'trackingMkFitDevel'
 }
 
-# mkFit for phase-2 initialStep tracking
-class UpgradeWorkflow_trackingMkFitPhase2(UpgradeWorkflowTracking):
+# phase-2 offline tracking with the CKF final fit in place of the mkFit final fit
+class UpgradeWorkflow_trackingCKFFitPhase2(UpgradeWorkflowTracking):
     def setup__(self, step, stepName, stepDict, k, properties):
         if 'Reco' in step: stepDict[stepName][k] = merge([self.step3, stepDict[step][k]])
     def condition_(self, fragment, stepList, key, hasHarvest):
         return ('Run4' in key)
-upgradeWFs['trackingMkFitPhase2'] = UpgradeWorkflow_trackingMkFitPhase2(
+upgradeWFs['trackingCKFFitPhase2'] = UpgradeWorkflow_trackingCKFFitPhase2(
     steps = [
         'Reco',
         'RecoFakeHLT',
@@ -538,11 +538,11 @@ upgradeWFs['trackingMkFitPhase2'] = UpgradeWorkflow_trackingMkFitPhase2(
         'RecoNanoFakeHLT',
     ],
     PU = [],
-    suffix = '_trackingMkFitPhase2',
+    suffix = '_trackingCKFFitPhase2',
     offset = 0.702,
 )
-upgradeWFs['trackingMkFitPhase2'].step3 = {
-    '--procModifiers': 'trackingMkFitCommon,trackingMkFitInitialStep'
+upgradeWFs['trackingCKFFitPhase2'].step3 = {
+    '--procModifiers': 'trackingCKFFit'
 }
 
 # LST and mkFit on CPU, initialStep+highPtTripletStep-only tracking-only
